@@ -96,6 +96,8 @@ dotnet publish "$task_root/src/AgMemory.Web/AgMemory.Web.csproj" \
   --no-restore \
   -p:PublishSingleFile=false \
   -p:PublishTrimmed=false \
+  -p:DebugType=None -p:DebugSymbols=false \
+  -p:PathMap="$task_root=/src/agmemory" \
   -p:ServerGarbageCollection=false \
   -p:Version="$version" \
   --output "$publish_root"
@@ -105,6 +107,7 @@ ditto "$publish_root" "$app_bundle/Contents/MacOS"
 dotnet publish "$task_root/src/AgMemory.McpServer/AgMemory.McpServer.csproj" \
   --configuration Release --runtime "$runtime_id" --self-contained true \
   -p:PublishSingleFile=false -p:PublishTrimmed=false -p:Version="$version" \
+  -p:DebugType=None -p:DebugSymbols=false -p:PathMap="$task_root=/src/agmemory" \
   --output "$app_bundle/Contents/MacOS/mcp"
 create_application_icon
 sed "s/@VERSION@/$version/g" "$task_root/scripts/macos/Info.plist.template" > "$app_bundle/Contents/Info.plist"
