@@ -117,6 +117,9 @@ DEVELOPER_DIR="$native_developer_dir" xcrun swiftc -swift-version 5 -O \
   "$task_root/scripts/macos/AgMemoryDesktop.swift" "$task_root/scripts/macos/TerminationDeadline.swift" "$task_root/scripts/macos/DesktopInstallation.swift" \
   "$task_root/scripts/macos/DesktopBackground.swift" "$task_root/scripts/macos/DesktopUpdates.swift" -o "$app_bundle/Contents/MacOS/AgMemoryDesktop"
 
+# Published debug symbols contain local source paths; keep those in the build tree.
+find "$app_bundle" -type f -name '*.pdb' -delete
+
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$app_bundle"
 fi
