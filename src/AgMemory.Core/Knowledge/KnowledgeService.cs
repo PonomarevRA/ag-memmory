@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using AgMemory.Contracts;
 
@@ -21,11 +20,13 @@ public sealed partial class KnowledgeService(IKnowledgeStore store, string profi
         Func<KnowledgeState, DateTimeOffset, KnowledgeMutationResult> change, CancellationToken cancellationToken)
     {
         Text(requestKey, 160);
-        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { operation, payload }, Json))));
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { operation, payload }, Json);
+        var fingerprint = Convert.ToHexString(SHA256.HashData(bytes));
+        var ledger = store as IKnowledgeReplayStore;
         for (var attempt = 0; attempt < 8; attempt++)
         {
             var existing = await store.ReadAsync(profileKey, cancellationToken).ConfigureAwait(false);
-            var replay = store is IKnowledgeReplayStore ledger
+            var replay = ledger is not null
                 ? await ledger.ReadRequestAsync(profileKey, requestKey, cancellationToken).ConfigureAwait(false)
                 : existing.Requests.GetValueOrDefault(requestKey);
             if (replay is not null)
@@ -33,10 +34,12 @@ public sealed partial class KnowledgeService(IKnowledgeStore store, string profi
                 if (replay.Fingerprint != fingerprint) throw new InvalidOperationException("request_conflict");
                 return new("replayed", replay.ResultKey, replay.ResultRevision);
             }
-            if (store is not IKnowledgeReplayStore && existing.Requests.Count >= MaximumRequests)
+            if (ledger is null && existing.Requests.Count >= MaximumRequests)
                 throw new InvalidOperationException("knowledge_capacity_exceeded");
-            // Isolate the proposed state because in-memory and file adapters may retain the read snapshot.
-            var next = JsonSerializer.Deserialize<KnowledgeState>(JsonSerializer.Serialize(existing, Json), Json)!;
+            // A store can opt into mutating its detached snapshot. Clone snapshots from other adapters.
+            var next = existing;
+            if (ledger?.ReadsDetachedState != true)
+                next = JsonSerializer.Deserialize<KnowledgeState>(JsonSerializer.SerializeToUtf8Bytes(existing, Json), Json)!;
             var now = _utcNow();
             var result = change(next, now);
             next.Requests.Add(requestKey, new(requestKey, fingerprint, operation, result.Key, result.Revision, now));

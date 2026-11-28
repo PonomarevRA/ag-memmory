@@ -72,6 +72,49 @@ public sealed class IndexedRecallTests : IDisposable
         Assert.Equal(expectedQueries - 2, miss.Work.QueryExecutions);
     }
 
+    /// <summary>Warm context preserves provider order and returns current source metadata under one records lease.</summary>
+    [Fact]
+    public async Task WarmIndexedContextReturnsOrderedCanonicalSourcesInOneLease()
+    {
+        await using var store = new LanceDbMemoryStore(new(_path));
+        var scopes = new AuthorizedScopeSet([new ScopeSelector(Config.Scope)]);
+        var eligibility = new MemorySearchEligibility(scopes, null, _now);
+        const string query = "alpha beta";
+        var strongest = Record("z", "alpha beta strongest");
+        var expiring = Record("expiring", "alpha beta expiring");
+        await WriteAsync(store, [Record("a", "alpha weaker"), strongest, expiring]);
+        await store.SearchIndexedRecallCandidatesAsync(eligibility, query, 64, false, default);
+
+        var newExpiry = _now.AddHours(1);
+        var revised = strongest with { Version = 2, UpdatedAt = _now.AddSeconds(1), ExpiresAt = newExpiry };
+        var expired = expiring with { Version = 2, ExpiresAt = _now };
+        await using (var writer = await store.BeginTransactionAsync(default))
+        {
+            var writes = await writer.WriteRecordsAsync(scopes, [new(revised, 1), new(expired, 1)], default);
+            Assert.All(writes, result => Assert.True(result.Applied));
+            await writer.CommitAsync(default);
+        }
+        var rebuilt = await store.SearchIndexedRecallCandidatesAsync(eligibility, query, 64, false, default);
+        Assert.True(rebuilt.Work.IndexRebuilt);
+        var scan = await store.SearchRecallCandidatesAsync(eligibility, query, 64, false, default);
+        var expected = await store.ReadCurrentRecallSourcesAsync(eligibility, scan.Items, default);
+
+        var before = store.GateStatistics.Acquisitions;
+        var context = await store.SearchIndexedContextAsync(eligibility, query, 64, false, default);
+
+        Assert.Equal(before + 1, store.GateStatistics.Acquisitions);
+        Assert.Equal(2, context.CandidateCount);
+        Assert.Equal(expected, context.Sources);
+        Assert.Collection(context.Sources,
+            first =>
+            {
+                Assert.Equal(strongest.Id, first.Id);
+                Assert.Equal(2, first.Revision);
+                Assert.Equal(newExpiry, first.ExpiresAt);
+            },
+            second => Assert.Equal("a", second.Id.Value));
+    }
+
     /// <summary>Alias channels deduplicate logical keys even when their record IDs differ; long legacy queries keep working.</summary>
     [Fact]
     public async Task FusionPreservesDedupAndLegacyLongQuery()
@@ -89,7 +132,7 @@ public sealed class IndexedRecallTests : IDisposable
 
     /// <summary>A copied cache from another exact scope must rebuild; a forged derived row must never bypass canonical eligibility.</summary>
     [Fact]
-    public async Task WrongScopeCacheAndCorruptDerivedCandidatesCannotLeakThroughLegacyRecall()
+    public async Task WrongScopeCacheAndCorruptDerivedCandidatesCannotLeakThroughRecallOrContext()
     {
         await using var store = new LanceDbMemoryStore(new(_path));
         var foreignScope = Config.Scope with { WorkspaceId = new("foreign") };
@@ -111,9 +154,13 @@ public sealed class IndexedRecallTests : IDisposable
                 """;
             command.ExecuteNonQuery();
         }
-        await using var runtime = new LocalAgMemoryMcpRuntime(Config);
+        await using var runtime = new LocalAgMemoryMcpRuntime(Config with { UseRecallIndex = true, UseQueryAliases = false });
         Assert.Empty(await runtime.RecallAsync("foreignsecret", 10, default));
         Assert.Empty((await runtime.AgentContextAsync("foreignsecret", 8192, default)).Data!.Items);
+        var compact = await runtime.TaskContextCompactAsync("index-privacy", "foreignsecret");
+        Assert.Null(compact.Error);
+        Assert.Empty(compact.Data!.Items);
+        Assert.Equal(0, compact.Data.OmittedCandidateCount);
     }
 
     /// <summary>A single current projection rechecks lifecycle/type/expiry/text and reports the actual current revision.</summary>
@@ -154,22 +201,26 @@ public sealed class IndexedRecallTests : IDisposable
         throw new InvalidOperationException("Fixture cache is missing.");
     }
 
-    /// <summary>Denied cache writes cannot disable a readable canonical store; the operator can still retrieve through the scan fallback.</summary>
+    /// <summary>An unusable cache path forces canonical scan fallback for legacy recall and compact context.</summary>
     [Fact]
-    public async Task UnwritableDerivedCacheFallsBackToCanonicalRecall()
+    public async Task UnavailableDerivedCacheFallsBackToCanonicalRecallAndContext()
     {
-        if (OperatingSystem.IsWindows()) return;
         var cache = Path.Combine(_path, ".agmemory-recall-index");
-        try
-        {
-            await using (var seed = new LocalAgMemoryMcpRuntime(Config with { UseRecallIndex = false }))
-                await seed.RememberAsync("alpha cache permission fixture", "Fact", .5, .8, null, default);
-            Directory.CreateDirectory(cache);
-            File.SetUnixFileMode(cache, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-            await using var runtime = new LocalAgMemoryMcpRuntime(Config);
-            Assert.Single(await runtime.RecallAsync("alpha", 10, default));
-        }
-        finally { if (Directory.Exists(cache)) File.SetUnixFileMode(cache, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+        const string content = "alpha cache unavailable fixture";
+        await using (var seed = new LocalAgMemoryMcpRuntime(Config with { UseRecallIndex = false }))
+            await seed.RememberAsync(content, "Fact", .5, .8, null, default);
+        File.WriteAllText(cache, "A regular file cannot contain the posting database.");
+
+        await using var runtime = new LocalAgMemoryMcpRuntime(Config with { UseRecallIndex = true, UseQueryAliases = false });
+        Assert.Single(await runtime.RecallAsync("alpha", 10, default));
+        var compact = await runtime.TaskContextCompactAsync("index-fallback", "alpha");
+        Assert.Null(compact.Error);
+        var source = Assert.Single(compact.Data!.Items).Memory;
+        Assert.Equal(content, source.Content);
+        Assert.Equal(1, source.Revision);
+        var resolved = await runtime.AgentResolveAsync(source.CitationRef, default);
+        Assert.Null(resolved.Error);
+        Assert.Equal(content, resolved.Data!.Content);
     }
 
     private MemoryRecord Record(string id, string text) => new(new(id), Config.Scope, MemoryRecordType.Fact,

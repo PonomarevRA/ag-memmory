@@ -36,7 +36,6 @@ public sealed partial class LocalAgMemoryMcpRuntime
         {
             Scope = new MemoryScope(configuration.Scope.TenantId, new ScopeId(SharedProcedurePartition)),
             KnowledgeTeamId = SharedProcedurePartition,
-            UseKnowledgeJournal = false,
             ActivityDataDirectory = null,
             UsageAudit = LocalMcpUsageAuditConfiguration.Disabled
         };
@@ -55,8 +54,12 @@ public sealed partial class LocalAgMemoryMcpRuntime
     {
         ValidateRequestKey(requestKey);
         ValidateAgentText(applicability, 500);
-        var scopedKey = "shared-" + Hash(_agentReferences.Value.ProfileRef + ":" + requestKey);
+        var scopedKey = SharedProcedureRequestKey(requestKey);
         return _sharedProcedureLibrary.Value.SaveProcedureAsync(null, 0, goal, aliases, applicability, preconditions,
             steps, verification, null, scopedKey, cancellationToken);
     }, UsageAuditOperation.Remember);
+
+    /// <summary>Isolates replay keys by publishing profile within the shared library.</summary>
+    private string SharedProcedureRequestKey(string requestKey) =>
+        "shared-" + Hash(_agentReferences.Value.ProfileRef + ":" + requestKey);
 }

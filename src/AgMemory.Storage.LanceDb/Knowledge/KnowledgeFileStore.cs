@@ -13,6 +13,8 @@ namespace AgMemory.Storage.LanceDb;
 public sealed partial class KnowledgeFileStore : IKnowledgeStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { MaxDepth = 32 };
+    private readonly bool _taskWorking;
+    private readonly TimeProvider _clock;
     private readonly string _storagePath;
     private readonly string _directory;
     private readonly string _leasePath;
@@ -21,13 +23,17 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
 
     /// <summary>Uses only a server-configured storage root; profile keys are opaque server authority identifiers.</summary>
     public KnowledgeFileStore(string storagePath, KnowledgeFileStoreOptions? options = null)
-        : this(storagePath, options, false) { }
+        : this(storagePath, options, false, TimeProvider.System) { }
 
     /// <summary>Uses a separate schema-v1 namespace so older shared-context writers cannot discard task state.</summary>
     public static KnowledgeFileStore ForTaskWorking(string storagePath, KnowledgeFileStoreOptions? options = null) =>
-        new(storagePath, options, true);
+        ForTaskWorking(storagePath, options, TimeProvider.System);
 
-    private KnowledgeFileStore(string storagePath, KnowledgeFileStoreOptions? options, bool taskWorking)
+    /// <summary>Uses an explicit clock for deterministically checking task expiry under the storage lease.</summary>
+    public static KnowledgeFileStore ForTaskWorking(string storagePath, KnowledgeFileStoreOptions? options, TimeProvider clock) =>
+        new(storagePath, options, true, clock);
+
+    private KnowledgeFileStore(string storagePath, KnowledgeFileStoreOptions? options, bool taskWorking, TimeProvider clock)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storagePath);
         _storagePath = Path.GetFullPath(storagePath);
@@ -36,6 +42,10 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
         _leasePath = Path.Combine(_directory, leaseName);
         _options = options ?? new();
         _options.Validate();
+        if (taskWorking && _options.MaximumRetainedTaskProfiles < _options.MaximumProfiles)
+            throw new ArgumentException("Retained task capacity must cover the active capacity.", nameof(options));
+        _taskWorking = taskWorking;
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         _gate = new StorageLeaseGate(_directory, leaseName);
     }
 
@@ -75,7 +85,10 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
             CleanupTemps(path);
             var current = await ReadDocumentAsync(path, cancellationToken).ConfigureAwait(false);
             if (current.Version != expectedVersion) return false;
-            EnsureProfileCapacity(path);
+            if (_taskWorking)
+                await EnsureTaskAdmissionAsync(path, current, replacement, cancellationToken).ConfigureAwait(false);
+            else
+                EnsureProfileCapacity(path);
             Publish(path, replacement, cancellationToken);
             return true;
         }
@@ -83,7 +96,7 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
     }
 
     /// <summary>Hashes opaque keys so neither separators nor a caller-selected path can escape the configured directory.</summary>
-    private string DocumentPath(string profileKey)
+    internal string DocumentPath(string profileKey)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(profileKey);
         if (profileKey.Length > 1024 || profileKey.Any(char.IsControl)) throw new ArgumentException("Invalid profile key.", nameof(profileKey));
@@ -130,8 +143,8 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
     /// <summary>Bounds reads before allocating and rejects malformed or future-schema documents instead of overwriting them.</summary>
     private async Task<KnowledgeState> ReadDocumentAsync(string path, CancellationToken cancellationToken)
     {
-        if (!File.Exists(path)) return new();
-        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using var stream = OpenDocument(path);
+        if (stream is null) return new();
         if (stream.Length > _options.MaximumDocumentBytes) throw new InvalidDataException("Knowledge document exceeds its size limit.");
         try
         {
@@ -141,6 +154,13 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
             return state;
         }
         catch (JsonException error) { throw new InvalidDataException("Knowledge document is malformed.", error); }
+    }
+
+    /// <summary>Opens an existing document, distinguishing absence from access and device errors.</summary>
+    internal static FileStream? OpenDocument(string path)
+    {
+        try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); }
+        catch (FileNotFoundException) { return null; }
     }
 
     /// <summary>Checks envelope and aggregate bounds; domain-level rules remain in the application service.</summary>
@@ -172,10 +192,11 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
     }
 
     /// <summary>Bounds profile growth under the same lease that publishes new documents.</summary>
-    private void EnsureProfileCapacity(string path)
+    private void EnsureProfileCapacity(string path, int reserved = 0)
     {
         if (File.Exists(path)) return;
-        var count = 0;
+        var count = reserved;
+        if (count >= _options.MaximumProfiles) throw new InvalidDataException("Knowledge profile capacity reached.");
         foreach (var unused in Directory.EnumerateFiles(_directory, "*.json"))
             if (++count >= _options.MaximumProfiles) throw new InvalidDataException("Knowledge profile capacity reached.");
     }

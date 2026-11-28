@@ -8,6 +8,10 @@ namespace AgMemory.McpServer;
 
 public sealed partial class LocalAgMemoryMcpRuntime
 {
+    private const int MaximumWorkingContextBudget = 8192;
+    private const int WorkingContextCandidates = 64;
+    private const string WorkingContextPolicy = "knowledge-working-v2";
+
     /// <summary>
     /// Builds a bounded shared-authority response. Nonempty queries use the configured canonical ranking;
     /// empty working requests hydrate only current warm entries. Required L2 is never silently truncated.
@@ -31,7 +35,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
     private Task<AgentResponse<KnowledgeContextView>> WorkingContextCoreAsync(string? taskKey, string query, int budget,
         string mode, int maxCards, string[]? queryFacets, CancellationToken cancellationToken) => SafeKnowledgeAsync(async () =>
     {
-        if (query is null || query.Length > 1000 || budget is < 256 or > 8192 || mode is not ("working" or "search"))
+        if (query is null || query.Length > 1000 || budget is < 256 or > MaximumWorkingContextBudget || mode is not ("working" or "search"))
             throw new ArgumentException("Invalid working context request.");
         if (mode == "search" && string.IsNullOrWhiteSpace(query)) throw new ArgumentException("Search requires a query.");
         if (!string.IsNullOrWhiteSpace(query)) ValidateAgentText(query, 1000);
@@ -45,6 +49,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         var working = mode == "working" && workingState.WorkingSet?.ExpiresAtUtc > now ? workingState.WorkingSet : null;
         var residents = new List<MemoryRecord>();
         IReadOnlyList<MemoryLexicalRecallItem>? ranked = null;
+        (int CandidateCount, IReadOnlyList<MemoryRecallSource> Sources)? indexed = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var eligibility = new MemorySearchEligibility(AgentScopes, null, now);
         // An empty request resumes the bounded warm set without scanning the canonical corpus.
@@ -63,19 +68,23 @@ public sealed partial class LocalAgMemoryMcpRuntime
         }
         if (!string.IsNullOrWhiteSpace(query))
         {
-            ranked = facets.Count == 0
-                ? (await SearchAgentCandidatesAsync(eligibility, query, 64, cancellationToken).ConfigureAwait(false)).Items
-                : await SearchTaskContextFacetsAsync(eligibility, query, facets, cancellationToken).ConfigureAwait(false);
+            if (facets.Count != 0)
+                ranked = await SearchTaskContextFacetsAsync(eligibility, query, facets, cancellationToken).ConfigureAwait(false);
+            else if (_configuration.UseRecallIndex && (!_configuration.UseQueryAliases || RecallQueryAliases.Expand(query).Count == 0))
+                indexed = await _store.SearchIndexedContextAsync(eligibility, query, WorkingContextCandidates,
+                    _configuration.UseBm25Recall, cancellationToken).ConfigureAwait(false);
+            else
+                ranked = (await SearchAgentCandidatesAsync(eligibility, query, WorkingContextCandidates, cancellationToken).ConfigureAwait(false)).Items;
         }
         var selected = new List<KnowledgeContextItem>();
-        var context = new KnowledgeContextView(selected, working, 0, ranked?.Count ?? residents.Count, mode, "knowledge-working-v2")
+        var context = new KnowledgeContextView(selected, working, 0, indexed?.CandidateCount ?? ranked?.Count ?? residents.Count, mode, WorkingContextPolicy)
         {
             WorkingSetRevision = workingState.WorkingSet?.Revision ?? 0,
             TaskKey = taskKey
         };
         if (EstimateKnowledgeContext(context).EstimatedTokenCost > budget)
             throw new AgentRequestException("required_context_exceeds_budget");
-        await foreach (var source in ReadContextSourcesAsync(eligibility, ranked, residents, cancellationToken).ConfigureAwait(false))
+        await foreach (var source in ReadContextSourcesAsync(eligibility, ranked, indexed?.Sources, residents, cancellationToken).ConfigureAwait(false))
         {
             if (!seen.Add(source.Id.Value) || source.ExpiresAt <= DateTimeOffset.UtcNow) continue;
             var level = mode == "working" && HasCurrentWarmResidency(state, source.Id.Value, source.Revision, now) ? "L3" : "L10";
@@ -111,11 +120,20 @@ public sealed partial class LocalAgMemoryMcpRuntime
         return new(ToAgentMemory(source), level, KnowledgeService.GetUtility(state, source.Id.Value, source.Revision), review);
     }
 
-    /// <summary>Reads ranked sources in one bounded current projection; empty working requests yield already validated warm residents.</summary>
+    /// <summary>Yields sources verified with ranking, hydrates multi-channel and scan candidates, or resumes validated warm residents.</summary>
     private async IAsyncEnumerable<MemoryRecallSource> ReadContextSourcesAsync(MemorySearchEligibility eligibility,
-        IReadOnlyList<MemoryLexicalRecallItem>? ranked, IReadOnlyList<MemoryRecord> residents,
+        IReadOnlyList<MemoryLexicalRecallItem>? ranked, IReadOnlyList<MemoryRecallSource>? indexed, IReadOnlyList<MemoryRecord> residents,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        if (indexed is not null)
+        {
+            foreach (var source in indexed)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                yield return source;
+            }
+            yield break;
+        }
         if (ranked is null)
         {
             foreach (var source in residents)
@@ -149,5 +167,17 @@ public sealed partial class LocalAgMemoryMcpRuntime
             context = context with { EstimatedTokenCost = cost };
         }
         return context;
+    }
+
+    /// <summary>Checks the mandatory working envelope with worst-case omission digits for any supported query.</summary>
+    private static void ValidateWorkingContextBudget(KnowledgeWorkingSet working, string? taskKey)
+    {
+        var mandatory = new KnowledgeContextView([], working, 0, WorkingContextCandidates, "working", WorkingContextPolicy)
+        {
+            WorkingSetRevision = working.Revision,
+            TaskKey = taskKey
+        };
+        if (EstimateKnowledgeContext(mandatory).EstimatedTokenCost > MaximumWorkingContextBudget)
+            throw new AgentRequestException("required_context_exceeds_budget");
     }
 }

@@ -2,7 +2,7 @@
 name: agmemory
 description: "Use AgMemory for working context, cited knowledge, procedures, reported experience and feedback. For material tasks retrieve relevant memory, maintain bounded shared L2 when appropriate, classify reusable outcomes and record real use; persist exactly one final Outcome."
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # AgMemory
@@ -26,6 +26,8 @@ Legacy clients keep `memory_recall`, `memory_remember`, `memory_status`. They ca
 7. **Leave resumable state:** update L2 with the verified outcome, remaining questions and next action, preserving teammates' relevant facts. Do not claim it is durable forever or clear shared state by overwriting it with an empty summary. Report any failed required write or unavailable operation honestly.
 
 ## Procedures and experience
+
+For recurring sequences of MCP calls, search for a template with `memory_mcp_chains` when advertised. Check applicability, preconditions, the live tool schemas and the current task's authorization. Resolve symbolic arguments from task inputs or earlier successful responses. Stop if a required tool, value or permission is missing. After a real reusable sequence succeeds, save the generalized template with `memory_mcp_chain_save`. Store bindings and verification, never live arguments, output payloads or credentials. Use the local library by default and share only generalized sequences that are authorized for the tenant. On older servers, keep the same ordered plan as prose in `memory_procedure`. See [MCP chains](references/knowledge-workflows.md#reusable-mcp-chains).
 
 When the current connection advertises `memory_shared_procedure_discovery`, use it for reusable procedures across projects when private procedures lack a match or the task asks for shared guidance. Check applicability, preconditions and current authorization before applying shared advice. Keep project facts, task L2 and application outcomes in ordinary project memory.
 

@@ -19,7 +19,7 @@ public sealed class LocalKnowledgeFeature
     {
         var config = _configuration ?? throw new InvalidOperationException("Knowledge is unavailable.");
         var profile = KnowledgeProfileIdentity.GetKnowledge(config.StoragePath, config.Actor, config.Scope, config.KnowledgeTeamId);
-        var service = new KnowledgeService(new KnowledgeFileStore(config.StoragePath), profile);
+        var service = new KnowledgeService(new KnowledgeJournalStore(config.StoragePath), profile);
         var state = await service.GetAsync(cancellationToken).ConfigureAwait(false);
         var sources = new List<KnowledgeSourceView>();
         var eligibleSourceIds = new HashSet<string>(StringComparer.Ordinal);

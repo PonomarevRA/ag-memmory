@@ -36,7 +36,7 @@ public sealed class KnowledgeTransportTests
             foreach (var name in knowledge) Assert.Contains(name, names);
             Assert.Contains("memory_skill", names);
             var setup = await Call("memory_skill", new());
-            Assert.Equal("2.1.0", setup.GetProperty("Data").GetProperty("Manifest").GetProperty("Version").GetString());
+            Assert.Equal("2.2.0", setup.GetProperty("Data").GetProperty("Manifest").GetProperty("Version").GetString());
             Assert.Contains("knowledge_capabilities", setup.GetProperty("Data").GetProperty("Content").GetString());
             var discovery = await Call("memory_capabilities", new());
             Assert.Equal("memory_skill", discovery.GetProperty("Data").GetProperty("Skill").GetProperty("Operation").GetString());

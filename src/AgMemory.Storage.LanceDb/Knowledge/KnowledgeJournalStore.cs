@@ -5,15 +5,17 @@ using Microsoft.Data.Sqlite;
 namespace AgMemory.Storage.LanceDb;
 
 /// <summary>
-/// Opt-in transactional state plus durable receipt ledger. Migration fences legacy writers under their existing lease.
+/// Transactional state and durable receipt ledger. The first access to an existing v1 profile imports it under the shared lease.
 /// Receipts are never evicted: the namespace has a one-million-receipt bound; the database has a512MiB bound.
 /// Preserved v1 files and transient SQLite rollback journals are separate from that database-byte quota.
 /// </summary>
-public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
+public sealed partial class KnowledgeJournalStore : IKnowledgeReplayStore
 {
     private readonly string _directory;
     private readonly string _database;
+    private readonly string _connectionString;
     private readonly StorageLeaseGate _gate;
+    private readonly bool _taskWorking;
     private readonly KnowledgeFileStore _legacy;
     private readonly Action<string>? _checkpoint;
     private readonly int _maximumRequests;
@@ -21,7 +23,10 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
     public const int MaximumDatabaseBytes = 512 * 1024 * 1024;
     public const int MaximumReceiptCount = 1_000_000;
     private const int DatabasePageSize = 4096;
+    private static readonly string JournalPragmas =
+        $"PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA max_page_count={MaximumDatabaseBytes / DatabasePageSize};";
     public int MaximumRequests => _maximumRequests;
+    public bool ReadsDetachedState => true;
 
     /// <summary>Selects only the server-configured knowledge namespace; construction performs no I/O or automatic migration.</summary>
     public KnowledgeJournalStore(string storagePath, bool taskWorking = false)
@@ -32,43 +37,108 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
     {
         if (maximumRequests is < 1 or > MaximumReceiptCount) throw new ArgumentOutOfRangeException(nameof(maximumRequests));
         _maximumRequests = maximumRequests;
+        _taskWorking = taskWorking;
         _checkpoint = checkpoint;
         _directory = Path.Combine(Path.GetFullPath(storagePath), taskWorking ? ".agmemory-working" : ".agmemory-knowledge");
         _database = Path.Combine(_directory, "knowledge-v2.sqlite");
+        _connectionString = new SqliteConnectionStringBuilder { DataSource = _database, Pooling = false }.ToString();
         _gate = new(_directory, taskWorking ? ".working.lock" : ".knowledge.lock");
         _legacy = taskWorking ? KnowledgeFileStore.ForTaskWorking(storagePath) : new(storagePath);
     }
 
-    /// <summary>
-    /// Explicitly imports one profile and all receipts, preserving exact legacy bytes. A crash before the fence leaves
-    /// legacy authoritative; repeating migration replaces the unused imported snapshot before publishing the fence.
-    /// </summary>
+    /// <summary>Imports or creates the selected profile under its namespace lease and validates the resulting aggregate.</summary>
     public async Task MigrateAsync(string profileKey, CancellationToken token = default)
     {
-        _legacy.PrepareMigrationLease(profileKey);
+        var path = _legacy.PrepareMigrationLease(profileKey);
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            Prepare();
-            if (IsFenced(profileKey)) { using var existing = Open(); ReadState(existing, profileKey); return; }
-            var state = await _legacy.ReadForMigrationAsync(profileKey, token).ConfigureAwait(false);
-            foreach (var (key, receipt) in state.Requests)
-                if (key != receipt.Key) throw new InvalidDataException("Legacy receipt lookup key does not match its payload.");
-            using var connection = Open();
-            using var transaction = connection.BeginTransaction();
-            Execute(connection, "DELETE FROM receipts WHERE profile=$p", profileKey, transaction: transaction);
-            Execute(connection, "DELETE FROM states WHERE profile=$p", profileKey, transaction: transaction);
-            using (var capacity = Command(connection, "SELECT count(*) FROM receipts", transaction: transaction))
-                if (Convert.ToInt64(capacity.ExecuteScalar()) + state.Requests.Count > MaximumRequests)
-                    throw new InvalidOperationException("knowledge_capacity_exceeded");
-            var stateJson = SerializeState(state);
-            Execute(connection, "INSERT INTO states(profile,version,origin,json) VALUES($p,$v,$v,$j)", profileKey, state.Version, stateJson, transaction: transaction);
-            foreach (var receipt in state.Requests.Values) InsertReceipt(connection, profileKey, receipt, transaction);
-            token.ThrowIfCancellationRequested();
-            transaction.Commit();
+            using var connection = await OpenProfileAsync(profileKey, path, create: true, token).ConfigureAwait(false);
+            ReadState(connection!, profileKey);
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>Opens the active generation, or imports v1 before yielding it. A missing profile stays empty until written.</summary>
+    private async ValueTask<SqliteConnection?> OpenProfileAsync(string profile, string path, bool create, CancellationToken token)
+    {
+        var schema = ReadDocumentSchema(path);
+        if (schema == 0 && !create && !DatabaseExists()) return null;
+        Prepare(requireExisting: schema == 2);
+        var connection = Open(initialize: schema != 2);
+        try
+        {
+            if (HasPendingActivation(connection, profile))
+            {
+                CompleteActivation(connection, profile, path, schema);
+                return connection;
+            }
+            if (schema == 2) return connection;
+            if (HasOrphanedState(connection, profile, missingDocument: schema == 0))
+                throw new InvalidDataException("The journal contains committed changes but its knowledge fence is missing.");
+
+            if (schema == 0 && !create)
+            {
+                connection.Dispose();
+                return null;
+            }
+
+            var reserved = schema == 0 ? CountUnfencedActivations(connection, token) : 0;
+            _legacy.CheckMigrationTarget(path, hasDocument: schema == 1, token, reserved);
+            var state = await _legacy.ReadForMigrationAsync(path, token).ConfigureAwait(false);
+            ImportProfile(connection, profile, state, token);
             _checkpoint?.Invoke("migration_import_committed");
-            _legacy.FenceForJournal(profileKey, state.Version, token);
+            _legacy.FenceForJournal(path, state.Version, hadDocument: schema == 1, token);
             _checkpoint?.Invoke("migration_fence_published");
+            return connection;
+        }
+        catch { connection.Dispose(); throw; }
+    }
+
+    /// <summary>Replaces an unactivated import and its receipts atomically, before the fence makes it authoritative.</summary>
+    private void ImportProfile(SqliteConnection connection, string profile, KnowledgeState state, CancellationToken token)
+    {
+        foreach (var (key, receipt) in state.Requests)
+            if (key != receipt.Key) throw new InvalidDataException("Legacy receipt lookup key does not match its payload.");
+
+        using var transaction = connection.BeginTransaction();
+        Execute(connection, "DELETE FROM receipts WHERE profile=$p", profile, transaction: transaction);
+        Execute(connection, "DELETE FROM states WHERE profile=$p", profile, transaction: transaction);
+        using (var capacity = Command(connection, "SELECT count(*) FROM receipts", transaction: transaction))
+            if (Convert.ToInt64(capacity.ExecuteScalar()) + state.Requests.Count > MaximumRequests)
+                throw new InvalidOperationException("knowledge_capacity_exceeded");
+
+        var stateJson = SerializeState(state);
+        Execute(connection, "INSERT INTO states(profile,version,origin,json) VALUES($p,$v,$v,$j)", profile, state.Version, stateJson, transaction: transaction);
+        foreach (var receipt in state.Requests.Values) InsertReceipt(connection, profile, receipt, transaction);
+        token.ThrowIfCancellationRequested();
+        transaction.Commit();
+    }
+
+    /// <summary>Protects journal writes and imported history if a profile document goes missing or is reverted.</summary>
+    private static bool HasOrphanedState(SqliteConnection connection, string profile, bool missingDocument)
+    {
+        var sql = missingDocument
+            ? "SELECT 1 FROM states WHERE profile=$p AND version<>0"
+            : "SELECT 1 FROM states WHERE profile=$p AND version<>origin";
+        using var command = Command(connection, sql, profile);
+        return command.ExecuteScalar() is not null;
+    }
+
+    /// <summary>Inspects a fenced profile without importing or creating its state.</summary>
+    public async Task<KnowledgeJournalStatus?> ReadStatusAsync(string profileKey, CancellationToken token = default)
+    {
+        var path = _legacy.PrepareMigrationLease(profileKey);
+        await _gate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (ReadDocumentSchema(path) != 2) return null;
+            Prepare(requireExisting: true);
+            using var connection = Open();
+            var state = ReadState(connection, profileKey);
+            using var profileCount = Command(connection, "SELECT count(*) FROM receipts WHERE profile=$p", profileKey);
+            using var total = Command(connection, "SELECT count(*) FROM receipts");
+            return new(state.Version, Convert.ToInt32(profileCount.ExecuteScalar()), Convert.ToInt32(total.ExecuteScalar()));
         }
         finally { _gate.Release(); }
     }
@@ -76,25 +146,30 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
     /// <summary>Rollback is allowed only before any accepted journal mutation; otherwise restore/export needs an explicit operator workflow.</summary>
     public async Task RollbackBeforeWritesAsync(string profileKey, CancellationToken token = default)
     {
-        _legacy.PrepareMigrationLease(profileKey);
+        var path = _legacy.PrepareMigrationLease(profileKey);
         await _gate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            Prepare(); RequireFence(profileKey);
+            if (ReadDocumentSchema(path) != 2) throw new InvalidOperationException("journal_migration_required");
+            Prepare(requireExisting: true);
             using var connection = Open();
             using var command = Command(connection, "SELECT version=origin FROM states WHERE profile=$p", profileKey);
             if (Convert.ToInt64(command.ExecuteScalar()) != 1) throw new InvalidOperationException("journal_rollback_has_new_writes");
-            _legacy.RestoreBeforeJournalWrites(profileKey, token);
+            _legacy.RestoreBeforeJournalWrites(path, token);
         }
         finally { _gate.Release(); }
     }
 
-    /// <summary>Reads only a fenced, migrated profile. The active aggregate omits receipts, which remain queryable in the ledger.</summary>
+    /// <summary>Reads the active generation and keeps receipts in the ledger. Reading an unknown profile creates no partition.</summary>
     public async Task<KnowledgeState> ReadAsync(string profileKey, CancellationToken cancellationToken)
     {
-        _legacy.PrepareMigrationLease(profileKey);
+        var path = _legacy.PrepareMigrationLease(profileKey);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try { Prepare(); RequireFence(profileKey); using var connection = Open(); return ReadState(connection, profileKey); }
+        try
+        {
+            using var connection = await OpenProfileAsync(profileKey, path, create: false, cancellationToken).ConfigureAwait(false);
+            return connection is null ? new() : ReadState(connection, profileKey);
+        }
         finally { _gate.Release(); }
     }
 
@@ -106,25 +181,35 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
         if (expectedVersion < 0 || expectedVersion == long.MaxValue || replacement.Version != expectedVersion + 1 || replacement.Requests is null || replacement.Requests.Count != 1)
             throw new ArgumentException("A journal mutation must advance one version and contain one receipt.");
         var stateJson = SerializeState(replacement);
-        var receipt = replacement.Requests.Values.Single();
-        _legacy.PrepareMigrationLease(profileKey);
+        using var receipts = replacement.Requests.Values.GetEnumerator();
+        receipts.MoveNext();
+        var receipt = receipts.Current;
+        var path = _legacy.PrepareMigrationLease(profileKey);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Prepare(); RequireFence(profileKey);
-            using var connection = Open();
+            using var connection = await OpenProfileAsync(profileKey, path, create: false, cancellationToken).ConfigureAwait(false);
+            if (connection is null)
+            {
+                if (expectedVersion != 0) return false;
+                await CommitFirstMutationAsync(profileKey, path, replacement, stateJson, receipt, cancellationToken)
+                    .ConfigureAwait(false);
+                return true;
+            }
+
             using var transaction = connection.BeginTransaction();
-            if (ReadState(connection, profileKey, transaction).Version != expectedVersion) return false;
+            var current = ReadState(connection, profileKey, transaction);
+            if (current.Version != expectedVersion) return false;
+            if (_taskWorking)
+                await EnsureTaskAdmissionAsync(path, current, replacement, connection, transaction, cancellationToken)
+                    .ConfigureAwait(false);
+
             using var duplicate = Command(connection, "SELECT 1 FROM receipts WHERE profile=$p AND key=$k", profileKey, key: receipt.Key, transaction: transaction);
             if (duplicate.ExecuteScalar() is not null) return false;
-            using var capacity = Command(connection, "SELECT count(*) FROM receipts", transaction: transaction);
-            if (Convert.ToInt64(capacity.ExecuteScalar()) >= MaximumRequests) throw new InvalidOperationException("knowledge_capacity_exceeded");
+            EnsureReceiptCapacity(connection, transaction);
             Execute(connection, "UPDATE states SET version=$v,json=$j WHERE profile=$p", profileKey, replacement.Version, stateJson, transaction: transaction);
             InsertReceipt(connection, profileKey, receipt, transaction);
-            cancellationToken.ThrowIfCancellationRequested();
-            _checkpoint?.Invoke("mutation_before_commit");
-            transaction.Commit();
-            _checkpoint?.Invoke("mutation_committed");
+            CommitMutation(transaction, cancellationToken);
             return true;
         }
         finally { _gate.Release(); }
@@ -133,11 +218,12 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
     /// <summary>Looks up the complete retained receipt, including requests older than the original 4096-entry bound.</summary>
     public async Task<KnowledgeRequestReceipt?> ReadRequestAsync(string profileKey, string requestKey, CancellationToken cancellationToken)
     {
-        _legacy.PrepareMigrationLease(profileKey);
+        var path = _legacy.PrepareMigrationLease(profileKey);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Prepare(); RequireFence(profileKey); using var connection = Open();
+            using var connection = await OpenProfileAsync(profileKey, path, create: false, cancellationToken).ConfigureAwait(false);
+            if (connection is null) return null;
             using var command = Command(connection, "SELECT json FROM receipts WHERE profile=$p AND key=$k", profileKey, key: requestKey);
             return command.ExecuteScalar() is string json ? JsonSerializer.Deserialize<KnowledgeRequestReceipt>(json)
                 ?? throw new InvalidDataException("Invalid replay receipt.") : null;
@@ -154,11 +240,13 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
 
     private async Task<int> CountRequestsCoreAsync(string profileKey, bool entireNamespace, CancellationToken cancellationToken)
     {
-        _legacy.PrepareMigrationLease(profileKey);
+        var path = _legacy.PrepareMigrationLease(profileKey);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Prepare(); RequireFence(profileKey); using var connection = Open();
+            using var connection = await OpenProfileAsync(profileKey, path, create: false, cancellationToken).ConfigureAwait(false)
+                ?? (entireNamespace && DatabaseExists() ? Open() : null);
+            if (connection is null) return 0;
             using var command = Command(connection, entireNamespace ? "SELECT count(*) FROM receipts" : "SELECT count(*) FROM receipts WHERE profile=$p", entireNamespace ? null : profileKey);
             return Convert.ToInt32(command.ExecuteScalar());
         }
@@ -166,25 +254,37 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
     }
 
     /// <summary>Opens a private DELETE-journal database so a namespace lease is also a complete backup snapshot boundary.</summary>
-    private SqliteConnection Open()
+    private SqliteConnection Open(bool initialize = false) => OpenDatabase(initialize, allowEmpty: false)!;
+
+    /// <summary>Optionally treats an uninitialized database without schema objects as absent for capacity diagnostics.</summary>
+    private SqliteConnection? OpenDatabase(bool initialize, bool allowEmpty)
     {
-        var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _database, Pooling = false }.ToString());
+        var connection = new SqliteConnection(_connectionString);
         try
         {
             connection.Open();
-            using (var pageSize = connection.CreateCommand())
-            {
-                pageSize.CommandText = $"PRAGMA page_size={DatabasePageSize}; PRAGMA page_size;";
-                if (Convert.ToInt64(pageSize.ExecuteScalar()) != DatabasePageSize) throw new InvalidDataException("Unsupported journal page size.");
-            }
-            Execute(connection, $"PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA max_page_count={MaximumDatabaseBytes / DatabasePageSize};");
             using var schema = Command(connection, "PRAGMA user_version");
             var schemaVersion = Convert.ToInt32(schema.ExecuteScalar());
             if (schemaVersion is not (0 or 2)) throw new InvalidDataException("Unsupported journal schema.");
             if (schemaVersion == 0)
             {
-                using var tables = Command(connection, "SELECT count(*) FROM sqlite_master WHERE type='table'");
-                if (Convert.ToInt64(tables.ExecuteScalar()) != 0) throw new InvalidDataException("Unrecognized journal database.");
+                if (!initialize && !allowEmpty) throw new InvalidDataException("A fenced knowledge journal has no schema.");
+                using (var objects = Command(connection, "SELECT count(*) FROM sqlite_master"))
+                    if (Convert.ToInt64(objects.ExecuteScalar()) != 0) throw new InvalidDataException("Unrecognized journal database.");
+                if (allowEmpty)
+                {
+                    connection.Dispose();
+                    return null;
+                }
+            }
+            using (var pageSize = connection.CreateCommand())
+            {
+                pageSize.CommandText = $"PRAGMA page_size={DatabasePageSize}; PRAGMA page_size;";
+                if (Convert.ToInt64(pageSize.ExecuteScalar()) != DatabasePageSize) throw new InvalidDataException("Unsupported journal page size.");
+            }
+            Execute(connection, JournalPragmas);
+            if (schemaVersion == 0)
+            {
                 // Schema and schema-version commit together; an interrupted first open leaves an empty retryable database.
                 using var transaction = connection.BeginTransaction();
                 Execute(connection, """
@@ -200,15 +300,16 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
     }
 
     /// <summary>Rejects linked database files and keeps the directory and database private before SQLite opens them.</summary>
-    private void Prepare()
+    private void Prepare(bool requireExisting)
     {
         foreach (var path in new[] { Path.GetDirectoryName(_directory)!, _directory, _database, _database + "-journal", _database + "-wal", _database + "-shm" })
             if (new FileInfo(path).LinkTarget is not null || new DirectoryInfo(path).LinkTarget is not null)
                 throw new IOException("Journal paths cannot be symbolic links.");
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(_directory);
         else Directory.CreateDirectory(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        if (!File.Exists(_database))
+        if (!DatabaseExists())
         {
+            if (requireExisting) throw new InvalidDataException("The fenced knowledge journal database is missing.");
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             using var unused = new FileStream(_database, options);
@@ -217,22 +318,26 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(_database, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
-    /// <summary>Checks the minimal legacy-visible fence without accepting an unknown future schema as a migrated profile.</summary>
-    private bool IsFenced(string profile)
+    /// <summary>Distinguishes a genuinely absent database from permission and I/O errors.</summary>
+    private bool DatabaseExists()
     {
-        var path = _legacy.MigrationPath(profile);
-        if (new FileInfo(path).LinkTarget is not null) throw new IOException("Unsafe journal fence.");
-        if (!File.Exists(path)) return false;
-        if (new FileInfo(path).Length > MaximumStateBytes) throw new InvalidDataException("Oversized journal fence.");
-        using var document = JsonDocument.Parse(File.ReadAllBytes(path));
-        var schema = document.RootElement.GetProperty("SchemaVersion").GetInt32();
-        if (schema is not (1 or 2)) throw new InvalidDataException("Unsupported knowledge schema.");
-        return schema == 2;
+        try { _ = File.GetAttributes(_database); return true; }
+        catch (FileNotFoundException) { return false; }
     }
 
-    private void RequireFence(string profile)
+    /// <summary>Recognizes the legacy document and journal fence without treating unreadable files as missing.</summary>
+    private int ReadDocumentSchema(string path)
     {
-        if (!IsFenced(profile)) throw new InvalidOperationException("journal_migration_required");
+        using var stream = _legacy.OpenMigrationDocument(path);
+        if (stream is null) return 0;
+        if (stream.Length > MaximumStateBytes) throw new InvalidDataException("Oversized knowledge document.");
+        using var document = JsonDocument.Parse(stream);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Invalid knowledge document.");
+        if (!root.TryGetProperty("SchemaVersion", out var value)) return 1;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var schema) || schema is not (1 or 2))
+            throw new InvalidDataException("Unsupported knowledge schema.");
+        return schema;
     }
 
     /// <summary>Bounds state bytes independently of the durable receipt table; existing domain collection caps still apply.</summary>
@@ -281,3 +386,6 @@ public sealed class KnowledgeJournalStore : IKnowledgeReplayStore
         command.ExecuteNonQuery();
     }
 }
+
+/// <summary>Operator view of a fenced profile and its namespace's durable replay count.</summary>
+public sealed record KnowledgeJournalStatus(long Version, int ProfileReceipts, int NamespaceReceipts);

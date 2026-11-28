@@ -94,7 +94,12 @@ public sealed partial class KnowledgeService
     }
 
     /// <summary>Finds bounded text candidates. Environment is an exact applicability label; absence never implies compatibility.</summary>
-    public static IReadOnlyList<KnowledgeProcedure> FindProcedures(KnowledgeState state, string query, string environment, int limit = 10)
+    public static IReadOnlyList<KnowledgeProcedure> FindProcedures(KnowledgeState state, string query, string environment, int limit = 10) =>
+        FindProcedures(state, query, environment, limit, null);
+
+    /// <summary>Applies an optional procedure filter before the result limit, preserving the legacy search order.</summary>
+    public static IReadOnlyList<KnowledgeProcedure> FindProcedures(KnowledgeState state, string query, string environment,
+        int limit, Predicate<KnowledgeProcedure>? filter)
     {
         Text(query, 1000); Text(environment, 1000);
         if (limit is < 1 or > 25) throw new ArgumentException("invalid_argument");
@@ -105,7 +110,7 @@ public sealed partial class KnowledgeService
             var matches = procedure.Goal.Contains(query, StringComparison.OrdinalIgnoreCase) || procedure.Key.Contains(query, StringComparison.OrdinalIgnoreCase);
             foreach (var alias in procedure.Aliases)
                 if (alias.Contains(query, StringComparison.OrdinalIgnoreCase)) matches = true;
-            if (matches) results.Add(procedure);
+            if (matches && (filter is null || filter(procedure))) results.Add(procedure);
         }
         results.Sort((left, right) => string.Compare(left.Key, right.Key, StringComparison.Ordinal));
         return results.Take(limit).ToArray();

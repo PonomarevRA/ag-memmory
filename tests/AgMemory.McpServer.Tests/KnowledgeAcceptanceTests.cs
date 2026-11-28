@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgMemory.McpServer;
+using AgMemory.Storage.LanceDb;
 using Xunit;
 
 namespace AgMemory.McpServer.Tests;
@@ -23,7 +24,10 @@ public sealed class KnowledgeAcceptanceTests : IDisposable
         Assert.Null(first.Error);
         var requests = Assert.Single(first.Data!.Capacity!.Collections, item => item.Collection == "requests");
         Assert.Equal(1, requests.Used);
-        Assert.Equal(4095, requests.Remaining);
+        Assert.Equal(KnowledgeJournalStore.MaximumReceiptCount, requests.Limit);
+        Assert.Equal(requests.Limit - 1, requests.Remaining);
+        Assert.Equal("namespace", first.Data.Capacity.RequestCountScope);
+        Assert.Equal(1, first.Data.Capacity.ProfileRequestCount);
         Assert.Equal(JsonSerializer.Serialize(first.Data.Capacity), JsonSerializer.Serialize(second.Data!.Capacity));
         Assert.Equal(1, Assert.Single(first.Data.Capacity.Collections, item => item.Collection == "occurrences").Used);
     }

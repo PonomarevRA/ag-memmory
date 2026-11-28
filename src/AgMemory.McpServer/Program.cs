@@ -22,6 +22,7 @@ builder.Services
     .WithTools<AgentSkillTools>()
     .WithTools<KnowledgeMemoryTools>()
     .WithTools<ClaimMemoryTools>()
+    .WithTools<McpChainMemoryTools>()
     .WithTools<SharedProcedureMemoryTools>()
     .WithTools<TemporaryNoteMemoryTools>();
 

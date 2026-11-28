@@ -9,6 +9,7 @@ public sealed partial class LanceDbMemoryStore
     private const int LexicalRecallBatchRows = 256;
     private static readonly string[] LexicalRecallColumns =
         ["id", "record_type", "canonical_text", "importance", "confidence", "updated_at_utc", "deduplication_key"];
+    private static readonly string[] IndexedContextColumns = [..LexicalRecallColumns, "version", "expires_at_utc"];
 
     /// <summary>
     /// Streams the exact active, unexpired scope through the existing lexical scorer, retaining at most ten candidates.

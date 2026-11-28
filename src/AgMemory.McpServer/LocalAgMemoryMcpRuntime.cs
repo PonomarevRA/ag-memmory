@@ -22,10 +22,6 @@ public sealed record LocalAgMemoryMcpConfiguration(string StoragePath, ActorId A
     public const string RecallRankingVariable = "AGMEMORY_RECALL_RANKING";
     public bool UseRecallIndex { get; init; } = true;
     public const string RecallIndexVariable = "AGMEMORY_RECALL_INDEX";
-    /// <summary>Explicit operator migration is required before using journal state; legacy remains the default.</summary>
-    public bool UseKnowledgeJournal { get; init; }
-    public const string KnowledgeStorageVariable = "AGMEMORY_KNOWLEDGE_STORAGE";
-
     public const string KnowledgeTeamIdVariable = "AGMEMORY_KNOWLEDGE_TEAM_ID";
     /// <summary>Explicit journal root for direct composition; stdio startup supplies the app-data directory by default.</summary>
     public string? ActivityDataDirectory { get; init; }
@@ -56,17 +52,8 @@ public sealed record LocalAgMemoryMcpConfiguration(string StoragePath, ActorId A
             ActivityDataDirectory = ActivityIdentity.DataDirectory(),
             UseBm25Recall = ParseRecallRanking(Environment.GetEnvironmentVariable(RecallRankingVariable)),
             UseRecallIndex = ParseQueryAliases(Environment.GetEnvironmentVariable(RecallIndexVariable)),
-            UseQueryAliases = ParseQueryAliases(Environment.GetEnvironmentVariable(QueryAliasesVariable)),
-            UseKnowledgeJournal = ParseKnowledgeStorage(Environment.GetEnvironmentVariable(KnowledgeStorageVariable))
+            UseQueryAliases = ParseQueryAliases(Environment.GetEnvironmentVariable(QueryAliasesVariable))
         };
-
-    /// <summary>Never silently migrates existing data or accepts a misspelled storage mode.</summary>
-    public static bool ParseKnowledgeStorage(string? value) => value?.Trim().ToLowerInvariant() switch
-    {
-        null or "" or "legacy" => false,
-        "journal" => true,
-        _ => throw new ArgumentException("Knowledge storage must be legacy or journal.", nameof(value))
-    };
 
     /// <summary>Defaults to the packaged bounded dictionary; off/none disables it without changing the underlying ranker.</summary>
     public static bool ParseQueryAliases(string? value) => value?.Trim().ToLowerInvariant() switch
@@ -130,6 +117,8 @@ public sealed partial class LocalAgMemoryMcpRuntime : IAsyncDisposable
     public LocalAgMemoryMcpRuntime(LocalAgMemoryMcpConfiguration configuration, IUsageAuditStore? auditStore = null)
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
+        _knowledgeStore = new(configuration.StoragePath);
+        _taskKnowledgeStore = new(configuration.StoragePath, taskWorking: true);
         _sharedProcedureLibrary = new(() => new LocalAgMemoryMcpRuntime(SharedProcedureConfiguration(configuration)));
         // Activity is independent of the legacy opt-in audit. Failure to initialize never disables memory work.
         try

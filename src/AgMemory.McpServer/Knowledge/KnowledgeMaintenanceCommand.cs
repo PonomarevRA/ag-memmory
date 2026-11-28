@@ -26,17 +26,21 @@ public static class KnowledgeMaintenanceCommand
             else if (args[0] == "--knowledge-rollback-before-writes")
             {
                 await journal.RollbackBeforeWritesAsync(profile);
-                Console.WriteLine("Legacy generation restored; disable journal mode before reconnecting.");
+                Console.WriteLine("Legacy generation restored; use the previous release to keep writing that format.");
                 return 0;
             }
-            var state = await journal.ReadAsync(profile, default);
-            var receipts = await journal.CountRequestsAsync(profile, default);
-            var total = await journal.CountNamespaceRequestsAsync(profile, default);
-            Console.WriteLine(JsonSerializer.Serialize(new { Schema = "knowledge-journal/v2", state.Version, ProfileReceipts = receipts,
-                NamespaceReceipts = total, MaximumNamespaceReceipts = journal.MaximumRequests,
+            var status = await journal.ReadStatusAsync(profile);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                Schema = "knowledge-journal/v2",
+                Status = status is null ? "migration_pending" : "active",
+                Version = status?.Version,
+                ProfileReceipts = status?.ProfileReceipts,
+                NamespaceReceipts = status?.NamespaceReceipts,
+                MaximumNamespaceReceipts = journal.MaximumRequests,
                 MaximumDatabaseBytes = KnowledgeJournalStore.MaximumDatabaseBytes,
-                ByteLimitScope = "SQLite database only; rollback journal and preserved v1 files are separate",
-                Activation = "Set AGMEMORY_KNOWLEDGE_STORAGE=journal and reconnect all knowledge writers. Canonical memory tools remain available." }));
+                ByteLimitScope = "SQLite database only; rollback journal and preserved v1 files are separate"
+            }));
             return 0;
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or JsonException or Microsoft.Data.Sqlite.SqliteException)

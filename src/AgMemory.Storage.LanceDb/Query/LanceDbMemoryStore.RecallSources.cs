@@ -1,5 +1,6 @@
 using System.Globalization;
 using AgMemory.Contracts;
+using Apache.Arrow;
 
 namespace AgMemory.Storage.LanceDb;
 
@@ -42,11 +43,8 @@ public sealed partial class LanceDbMemoryStore
                     var content = Required(batch, "canonical_text", row);
                     if (!ranked.TryGetValue(id, out var candidate) || candidate.Content != content) continue;
                     var type = ParseEnum<MemoryRecordType>(Required(batch, "record_type", row));
-                    var revision = long.Parse(Required(batch, "version", row), CultureInfo.InvariantCulture);
-                    if (!Enum.IsDefined(type) || revision <= 0) throw new InvalidDataException("Invalid current recall source metadata.");
-                    var expires = Value(batch, "expires_at_utc", row);
-                    sources[id] = new(candidate.Id, type, content, revision, ParseUtc(Required(batch, "updated_at_utc", row)),
-                        expires is null ? null : ParseUtc(expires));
+                    var updatedAt = ParseUtc(Required(batch, "updated_at_utc", row));
+                    sources[id] = ReadRecallSource(batch, row, candidate.Id, type, content, updatedAt);
                 }
             }
             var ordered = new List<MemoryRecallSource>(sources.Count);
@@ -54,5 +52,14 @@ public sealed partial class LanceDbMemoryStore
             return ordered;
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>Reads citation metadata from a canonical batch after the caller verifies candidate identity and text.</summary>
+    private static MemoryRecallSource ReadRecallSource(RecordBatch batch, int row, MemoryId id, MemoryRecordType type, string content, DateTimeOffset updatedAt)
+    {
+        var revision = long.Parse(Required(batch, "version", row), CultureInfo.InvariantCulture);
+        if (!Enum.IsDefined(type) || revision <= 0) throw new InvalidDataException("Invalid current recall source metadata.");
+        var expires = Value(batch, "expires_at_utc", row);
+        return new(id, type, content, revision, updatedAt, expires is null ? null : ParseUtc(expires));
     }
 }

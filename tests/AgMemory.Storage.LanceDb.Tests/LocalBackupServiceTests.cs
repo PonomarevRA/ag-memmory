@@ -43,6 +43,9 @@ public sealed class LocalBackupServiceTests : IDisposable
         Assert.Equal("team context", File.ReadAllText(Path.Combine(restored, "memory-graph.lancedb", ".agmemory-knowledge", "team.json")));
         Assert.Equal(File.ReadAllBytes(Path.Combine(Data, "memory-graph.lancedb", ".agmemory-agent-key")), File.ReadAllBytes(Path.Combine(restored, "memory-graph.lancedb", ".agmemory-agent-key")));
         Assert.False(File.Exists(Path.Combine(restored, "memory-graph.lancedb", ".agmemory-store.lock")));
+        const string admission = ".agmemory-catalog-records-admission.lock";
+        Assert.True(File.Exists(Path.Combine(Data, "memory-graph.lancedb", admission)));
+        Assert.False(File.Exists(Path.Combine(restored, "memory-graph.lancedb", admission)));
         Assert.Equal("newer live state", File.ReadAllText(Path.Combine(Data, "memory-graph.lancedb", "fixture.lance")));
         await Assert.ThrowsAsync<IOException>(() => LocalBackupService.RestoreAsync(first.ArchivePath, Data));
     }

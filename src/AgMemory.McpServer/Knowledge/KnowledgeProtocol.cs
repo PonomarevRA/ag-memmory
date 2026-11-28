@@ -1,4 +1,5 @@
 using AgMemory.Contracts;
+using AgMemory.Storage.LanceDb;
 
 namespace AgMemory.McpServer;
 
@@ -26,8 +27,11 @@ public sealed record KnowledgeCapabilitiesView(string SchemaVersion, string Prof
     public string KnowledgeSharing { get; init; } = "actor";
     /// <summary>Included only when requested; discovery without usage does not open knowledge storage.</summary>
     public KnowledgeCapacity? Capacity { get; init; }
-    public string TaskWorkingStorage { get; init; } = "separate_bounded_schema_v1_namespace";
-    public int MaximumTaskWorkingProfiles { get; init; } = 128;
-    public string KnowledgeStorage { get; init; } = "legacy_v1";
+    public string TaskWorkingStorage { get; init; } = "separate_bounded_journal_v2_namespace";
+    public int MaximumTaskWorkingProfiles { get; init; } = KnowledgeFileStoreOptions.DefaultMaximumProfiles;
+    public int MaximumRetainedTaskWorkingProfiles { get; init; } = KnowledgeFileStoreOptions.DefaultMaximumRetainedTaskProfiles;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public TaskWorkingCapacity? TaskWorkingCapacity { get; init; }
+    public string KnowledgeStorage { get; init; } = "journal_v2";
     public int? JournalMaximumDatabaseBytes { get; init; }
 }

@@ -6,6 +6,10 @@ AgMemory is local long-term memory for AI agents. Save facts, outcomes and proce
 
 Search loaded cards in the knowledge catalogue and open a procedure to see its steps. Agents in different projects that use the same local store and tenant can publish and discover shared solutions through their regular MCP connections. [How the shared library works](docs/knowledge-retrieval-and-lifecycle.md#shared-procedure-library-across-projects).
 
+Current stable version is **1.8.2**. [Changes and upgrade notes](docs/releases/1.8.2.md).
+
+Agents can save and reuse MCP call sequences with bindings to task inputs and earlier results. [MCP chains](docs/memory/mcp-chains.md).
+
 ## Quick start
 
 Check [GitHub Releases](https://github.com/PonomarevRA/ag-memmory/releases) for an installer matching your OS and CPU. If no installer is listed, run from source. You need Git, the .NET 10 SDK selected by [global.json](global.json), Node.js 22.12+ or 24 LTS, and npm. The first build downloads NuGet and npm dependencies.

@@ -11,7 +11,26 @@ public sealed partial class LanceDbMemoryStore
     /// expiry/types/lifecycle remain query-time filters. At cache bounds or cache I/O failure, the existing bounded scan remains available.
     /// </summary>
     public async Task<MemoryLexicalRecallPage> SearchIndexedRecallCandidatesAsync(MemorySearchEligibility eligibility,
-        string query, int limit, bool useBm25, CancellationToken cancellationToken)
+        string query, int limit, bool useBm25, CancellationToken cancellationToken) =>
+        (await SearchIndexedRecallCoreAsync(eligibility, query, limit, useBm25, includeSources: false, cancellationToken)
+            .ConfigureAwait(false)).Page;
+
+    /// <summary>Returns the candidate count and ordered, citation-ready sources from one verified native generation.</summary>
+    public async Task<(int CandidateCount, IReadOnlyList<MemoryRecallSource> Sources)> SearchIndexedContextAsync(
+        MemorySearchEligibility eligibility, string query, int limit, bool useBm25, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(eligibility);
+        if (eligibility.RequiredLifecycleStatus != MemoryLifecycleStatus.Active)
+            throw new ArgumentException("Indexed context requires active records.", nameof(eligibility));
+        var (page, sources) = await SearchIndexedRecallCoreAsync(eligibility, query, limit, useBm25, includeSources: true,
+            cancellationToken).ConfigureAwait(false);
+        sources ??= await ReadCurrentRecallSourcesAsync(eligibility, page.Items, cancellationToken).ConfigureAwait(false);
+        return (page.Items.Count, sources);
+    }
+
+    /// <summary>Ranks and verifies candidates, optionally collecting source metadata during canonical verification.</summary>
+    private async Task<(MemoryLexicalRecallPage Page, IReadOnlyList<MemoryRecallSource>? Sources)> SearchIndexedRecallCoreAsync(
+        MemorySearchEligibility eligibility, string query, int limit, bool useBm25, bool includeSources, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(eligibility);
         if (eligibility.AuthorizedScopes.Selectors.Count != 1 || string.IsNullOrWhiteSpace(query) || limit is < 1 or > 64)
@@ -19,8 +38,9 @@ public sealed partial class LanceDbMemoryStore
         var scope = eligibility.AuthorizedScopes.Selectors[0].Scope;
         scope.Validate();
         var terms = Tokenize(query);
-        if (terms.Count == 0 || eligibility.Types is { Count: 0 }) return new([], new(0, 0, 0, 0, 0));
-        if (terms.Count > 128) return await SearchRecallCandidatesAsync(eligibility, query, limit, useBm25, cancellationToken).ConfigureAwait(false);
+        if (terms.Count == 0 || eligibility.Types is { Count: 0 }) return (new([], new(0, 0, 0, 0, 0)), []);
+        if (terms.Count > 128)
+            return (await SearchRecallCandidatesAsync(eligibility, query, limit, useBm25, cancellationToken).ConfigureAwait(false), null);
         cancellationToken.ThrowIfCancellationRequested(); ThrowIfDisposed();
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -56,17 +76,18 @@ public sealed partial class LanceDbMemoryStore
                 index.CompleteRebuild(version.ToString(CultureInfo.InvariantCulture));
             }
             var result = index.Search(eligibility, terms, limit, useBm25, cancellationToken);
-            result = await VerifyIndexedCandidatesAsync(table, eligibility, result, cancellationToken).ConfigureAwait(false);
-            return result with { Work = result.Work with { RowsScanned = result.Work.RowsScanned + rows,
+            List<MemoryRecallSource>? sources = includeSources ? new(result.Items.Count) : null;
+            result = await VerifyIndexedCandidatesAsync(table, eligibility, result, sources, cancellationToken).ConfigureAwait(false);
+            return (result with { Work = result.Work with { RowsScanned = result.Work.RowsScanned + rows,
                 MaximumBatchRows = Math.Max(maximumBatch, result.Work.MaximumBatchRows),
-                QueryExecutions = result.Work.QueryExecutions + (rebuilt ? 1 : 0), IndexRebuilt = rebuilt } };
+                QueryExecutions = result.Work.QueryExecutions + (rebuilt ? 1 : 0), IndexRebuilt = rebuilt } }, sources);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
         {
             // Cache availability cannot disable canonical search. The fallback runs after releasing the native lease below.
         }
         finally { _gate.Release(); }
-        return await SearchRecallCandidatesAsync(eligibility, query, limit, useBm25, cancellationToken).ConfigureAwait(false);
+        return (await SearchRecallCandidatesAsync(eligibility, query, limit, useBm25, cancellationToken).ConfigureAwait(false), null);
     }
 
     /// <summary>
@@ -74,15 +95,16 @@ public sealed partial class LanceDbMemoryStore
     /// and pinned native generation. Wrong-scope, missing or changed cache candidates cannot reach even legacy recall.
     /// </summary>
     private static async Task<MemoryLexicalRecallPage> VerifyIndexedCandidatesAsync(Table table,
-        MemorySearchEligibility eligibility, MemoryLexicalRecallPage page, CancellationToken token)
+        MemorySearchEligibility eligibility, MemoryLexicalRecallPage page, List<MemoryRecallSource>? sources, CancellationToken token)
     {
         if (page.Items.Count == 0) return page;
         var candidates = new Dictionary<string, MemoryLexicalRecallItem>(StringComparer.Ordinal);
         foreach (var candidate in page.Items) candidates[candidate.Id.Value] = candidate;
         var ids = string.Join(",", candidates.Keys.Select(Literal));
-        using var scan = table.Query().Select(LexicalRecallColumns).Where($"({BuildEligibilityPredicate(eligibility)}) AND id IN ({ids})");
+        var columns = sources is null ? LexicalRecallColumns : IndexedContextColumns;
+        using var scan = table.Query().Select(columns).Where($"({BuildEligibilityPredicate(eligibility)}) AND id IN ({ids})");
         using var reader = await scan.ToBatches(maxBatchLength: 64).ConfigureAwait(false);
-        var current = new Dictionary<string, MemoryLexicalRecallItem>(StringComparer.Ordinal);
+        var current = new Dictionary<string, (MemoryLexicalRecallItem Item, MemoryRecallSource? Source)>(StringComparer.Ordinal);
         long rows = 0;
         var maximumBatch = 0;
         await foreach (var batch in reader.WithCancellation(token).ConfigureAwait(false))
@@ -94,12 +116,19 @@ public sealed partial class LanceDbMemoryStore
                 token.ThrowIfCancellationRequested(); rows++;
                 var id = Required(batch, "id", row);
                 if (!candidates.TryGetValue(id, out var candidate) || candidate.Content != Required(batch, "canonical_text", row)) continue;
-                current[id] = ReadRecallProjection(batch, row, candidate.Score);
+                var item = ReadRecallProjection(batch, row, candidate.Score);
+                var source = sources is null ? null : ReadRecallSource(batch, row, item.Id, item.Type, item.Content, item.UpdatedAt);
+                current[id] = (item, source);
             }
         }
         var items = new List<MemoryLexicalRecallItem>(current.Count);
-        foreach (var candidate in page.Items) if (current.TryGetValue(candidate.Id.Value, out var source)) items.Add(source);
+        foreach (var candidate in page.Items)
+        {
+            if (!current.TryGetValue(candidate.Id.Value, out var result)) continue;
+            items.Add(result.Item);
+            if (result.Source is not null) sources?.Add(result.Source);
+        }
         return new(items, page.Work with { RowsScanned = page.Work.RowsScanned + rows, MaximumBatchRows = maximumBatch,
-            QueryExecutions = page.Work.QueryExecutions + 1, SelectedColumnCount = LexicalRecallColumns.Length });
+            QueryExecutions = page.Work.QueryExecutions + 1, SelectedColumnCount = columns.Length });
     }
 }

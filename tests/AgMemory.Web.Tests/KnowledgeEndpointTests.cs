@@ -31,7 +31,7 @@ public sealed class KnowledgeEndpointTests : IDisposable
         Assert.False(Directory.Exists(_path));
     }
 
-    /// <summary>Web reads the same exact authority document and only returns approved public fields.</summary>
+    /// <summary>Web imports the exact authority profile and returns only the approved public projection.</summary>
     [Fact]
     public async Task ConfiguredProfile_ReadsProceduresAndAggregatesWithoutIdentifiers()
     {
@@ -54,7 +54,8 @@ public sealed class KnowledgeEndpointTests : IDisposable
         Assert.DoesNotContain("private-runbook-url", json);
         Assert.DoesNotContain(config.StoragePath, json);
         Assert.DoesNotContain(profile, json);
-        Assert.Equal(1, (await store.ReadAsync(profile, default)).Version);
+        Assert.Equal(1, (await new KnowledgeJournalStore(config.StoragePath).ReadStatusAsync(profile))!.Version);
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.ReadAsync(profile, default));
         using var body = JsonDocument.Parse(json);
         Assert.Equal("available", body.RootElement.GetProperty("status").GetString());
     }

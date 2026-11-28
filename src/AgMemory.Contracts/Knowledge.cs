@@ -49,9 +49,13 @@ public interface IKnowledgeStore
     Task<bool> CompareExchangeAsync(string profileKey, long expectedVersion, KnowledgeState replacement, CancellationToken cancellationToken);
 }
 
-/// <summary>Optional durable replay ledger. State CAS and a single receipt must commit atomically; reads never truncate history.</summary>
+/// <summary>
+/// Durable replay ledger. State CAS and a single receipt commit atomically. Receipts stay in the ledger.
+/// </summary>
 public interface IKnowledgeReplayStore : IKnowledgeStore
 {
+    /// <summary>True when reads return detached snapshots that the caller can mutate as proposed state.</summary>
+    bool ReadsDetachedState => false;
     Task<KnowledgeRequestReceipt?> ReadRequestAsync(string profileKey, string requestKey, CancellationToken cancellationToken);
     Task<int> CountRequestsAsync(string profileKey, CancellationToken cancellationToken);
     Task<int> CountNamespaceRequestsAsync(string profileKey, CancellationToken cancellationToken);

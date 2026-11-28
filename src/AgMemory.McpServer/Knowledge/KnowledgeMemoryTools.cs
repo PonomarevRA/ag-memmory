@@ -9,7 +9,7 @@ namespace AgMemory.McpServer;
 public sealed class KnowledgeMemoryTools(LocalAgMemoryMcpRuntime memory)
 {
     [McpServerTool(Name = "knowledge_capabilities", ReadOnly = true, OpenWorld = false)]
-    [Description("Discover knowledge-v1 operations and limitations. Optional includeUsage=true reads domain capacity/headroom without mutation; default discovery does not read the knowledge store. Shared L2; no human ratings, foundation approval or trusted verifier.")]
+    [Description("Discover knowledge-v1 operations and limitations. Optional includeUsage=true reads domain capacity and store-wide task working slots. Default discovery does not read knowledge documents. Shared L2; no human ratings, foundation approval or trusted verifier.")]
     public async Task<string> CapabilitiesAsync(bool includeUsage = false, CancellationToken cancellationToken = default) =>
         JsonSerializer.Serialize(await memory.KnowledgeCapabilitiesAsync(includeUsage, cancellationToken).ConfigureAwait(false));
 
@@ -88,7 +88,7 @@ public sealed class KnowledgeMemoryTools(LocalAgMemoryMcpRuntime memory)
             await memory.TaskContextCompactAsync(taskKey, query, budget, mode, maxCards, queryFacets, cancellationToken).ConfigureAwait(false));
 
     [McpServerTool(Name = "task_working_update", Idempotent = true, OpenWorld = false)]
-    [Description("CAS-update named task L2 for 24h. Read task_context.WorkingSetRevision first; keep requestKey on retry. Separate from legacy shared L2. Maximum128 task partitions per store; labels confer no authorization or private-agent identity.")]
+    [Description("CAS-update named task L2 for 24h. Read task_context.WorkingSetRevision first, including after expiry. Keep requestKey on retry. Up to 128 active tasks and 1024 retained documents per store. Expiry frees an active slot and preserves replay. Labels confer no authorization or private-agent identity.")]
     public async Task<string> TaskWorkingAsync(string taskKey, string goal, string[] facts, string[] assumptions,
         string[] questions, string nextAction, long expectedRevision, string requestKey,
         CancellationToken cancellationToken = default) => JsonSerializer.Serialize(

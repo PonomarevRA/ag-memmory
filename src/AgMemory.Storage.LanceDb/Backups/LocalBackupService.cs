@@ -109,6 +109,6 @@ public sealed partial class LocalBackupService
         }
     }
 
-    private static bool IsLease(string name) => name is ".agmemory-store.lock" or ".agmemory-audit.lock" or ".knowledge.lock" or ".working.lock" or ".annotations.lock" ||
+    private static bool IsLease(string name) => name is StorageLeaseGate.RecordsLeaseName or ".agmemory-audit.lock" or ".knowledge.lock" or ".working.lock" or ".annotations.lock" ||
         name.StartsWith(".agmemory-catalog-", StringComparison.Ordinal) && name.EndsWith(".lock", StringComparison.Ordinal);
 }

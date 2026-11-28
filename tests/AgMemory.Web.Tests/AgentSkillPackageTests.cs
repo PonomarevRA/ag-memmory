@@ -67,7 +67,7 @@ public sealed class AgentSkillPackageTests
             Assert.Equal(AgentSkillPackage.Read("SKILL.md"), await client.GetStringAsync("/api/agent-setup/skill"));
             using var zip = await client.GetAsync("/api/agent-setup/skill.zip");
             Assert.Equal("application/zip", zip.Content.Headers.ContentType!.MediaType);
-            Assert.Contains("2.1.0", zip.Content.Headers.ContentDisposition!.FileName);
+            Assert.Contains("2.2.0", zip.Content.Headers.ContentDisposition!.FileName);
             Assert.Equal(AgentSkillPackage.Archive(), await zip.Content.ReadAsByteArrayAsync());
             foreach (var resource in AgentSkillPackage.Manifest().Resources)
                 Assert.Equal(AgentSkillPackage.Read(resource.Path), await client.GetStringAsync(resource.Url));

@@ -7,12 +7,13 @@ namespace AgMemory.McpServer;
 
 public sealed partial class LocalAgMemoryMcpRuntime
 {
+    private readonly KnowledgeJournalStore _knowledgeStore;
+    private readonly KnowledgeJournalStore _taskKnowledgeStore;
+
     private string KnowledgeProfileRef => KnowledgeProfileIdentity.GetKnowledge(
         _configuration.StoragePath, _configuration.Actor, _configuration.Scope, _configuration.KnowledgeTeamId);
-    private IKnowledgeStore KnowledgeStore => _configuration.UseKnowledgeJournal
-        ? new KnowledgeJournalStore(_configuration.StoragePath) : new KnowledgeFileStore(_configuration.StoragePath);
-    private KnowledgeService Knowledge => new(KnowledgeStore, KnowledgeProfileRef);
-    private KnowledgeService TaskKnowledge(string taskKey) => new(KnowledgeFileStore.ForTaskWorking(_configuration.StoragePath),
+    private KnowledgeService Knowledge => new(_knowledgeStore, KnowledgeProfileRef);
+    private KnowledgeService TaskKnowledge(string taskKey) => new(_taskKnowledgeStore,
         KnowledgeProfileIdentity.GetTaskWorking(_configuration.StoragePath, _configuration.Actor,
             _configuration.Scope, _configuration.KnowledgeTeamId, taskKey));
     private string ProcedurePurpose => KnowledgePurpose("knowledge-procedure:");
@@ -29,12 +30,12 @@ public sealed partial class LocalAgMemoryMcpRuntime
         CancellationToken cancellationToken = default) => SafeAgentAsync(async () =>
     {
         var capacity = includeUsage ? KnowledgeService.GetCapacity(await Knowledge.GetAsync(cancellationToken).ConfigureAwait(false)) : null;
-        if (capacity is not null && KnowledgeStore is IKnowledgeReplayStore ledger)
+        if (capacity is not null)
         {
-            var profileUsed = await ledger.CountRequestsAsync(KnowledgeProfileRef, cancellationToken).ConfigureAwait(false);
-            var used = await ledger.CountNamespaceRequestsAsync(KnowledgeProfileRef, cancellationToken).ConfigureAwait(false);
+            var profileUsed = await _knowledgeStore.CountRequestsAsync(KnowledgeProfileRef, cancellationToken).ConfigureAwait(false);
+            var used = await _knowledgeStore.CountNamespaceRequestsAsync(KnowledgeProfileRef, cancellationToken).ConfigureAwait(false);
             var collections = capacity.Collections.ToList();
-            collections[0] = new("requests", used, ledger.MaximumRequests, Math.Max(0, ledger.MaximumRequests - used), used >= ledger.MaximumRequests * .8);
+            collections[0] = new("requests", used, _knowledgeStore.MaximumRequests, Math.Max(0, _knowledgeStore.MaximumRequests - used), used >= _knowledgeStore.MaximumRequests * .8);
             capacity = capacity with { Collections = collections, ReplayRetention = "durable_journal_no_eviction_namespace_limits_apply",
                 RequestCountScope = "namespace", ProfileRequestCount = profileUsed };
         }
@@ -44,11 +45,15 @@ public sealed partial class LocalAgMemoryMcpRuntime
              "task_working_update", "task_context", "task_context_compact", "memory_claim", "memory_claims", "memory_evidence",
              "memory_procedure_facets", "memory_procedure_discovery", "memory_shared_procedure_discovery", "memory_shared_procedure_publish",
              "memory_review", "memory_warm_exclude",
-             "memory_temporary_note_create", "memory_temporary_notes", "memory_temporary_note_read"],
-            "shared_configured_authority", "caller_labels_unverified", false, false, false, 8192, "explicit_reversible_warm_exclusion")
+             "memory_temporary_note_create", "memory_temporary_notes", "memory_temporary_note_read",
+             "memory_mcp_chain_save", "memory_mcp_chains"],
+            "shared_configured_authority", "caller_labels_unverified", false, false, false, MaximumWorkingContextBudget, "explicit_reversible_warm_exclusion")
         { KnowledgeProfileRef = KnowledgeProfileRef, KnowledgeSharing = _configuration.KnowledgeTeamId is null ? "actor" : "local_team", Capacity = capacity,
-          KnowledgeStorage = _configuration.UseKnowledgeJournal ? "journal_v2_explicit_migration" : "legacy_v1",
-          JournalMaximumDatabaseBytes = _configuration.UseKnowledgeJournal ? KnowledgeJournalStore.MaximumDatabaseBytes : null };
+          TaskWorkingCapacity = includeUsage
+              ? await _taskKnowledgeStore.ReadTaskWorkingCapacityAsync(cancellationToken).ConfigureAwait(false)
+              : null,
+          KnowledgeStorage = "journal_v2",
+          JournalMaximumDatabaseBytes = KnowledgeJournalStore.MaximumDatabaseBytes };
     }, UsageAuditOperation.Status);
 
     /// <summary>Classifies one current canonical revision without granting caller-controlled foundation approval.</summary>
@@ -188,7 +193,8 @@ public sealed partial class LocalAgMemoryMcpRuntime
             ValidateAgentText(goal, 1000); ValidateAgentLines(facts); ValidateAgentLines(assumptions);
             ValidateAgentLines(questions); ValidateAgentText(nextAction, 1000);
             return Knowledge.SetWorkingSetAsync(new(expectedRevision + 1, goal, facts, assumptions, questions, nextAction,
-                DateTimeOffset.UtcNow.AddHours(24)), expectedRevision, requestKey, cancellationToken);
+                DateTimeOffset.UtcNow.AddHours(24)), expectedRevision, requestKey,
+                working => ValidateWorkingContextBudget(working, null), cancellationToken);
         });
 
     /// <summary>CAS-updates the named task's 24h L2 without modifying legacy shared state or other task partitions.</summary>
@@ -201,7 +207,8 @@ public sealed partial class LocalAgMemoryMcpRuntime
             ValidateAgentText(goal, 1000); ValidateAgentLines(facts); ValidateAgentLines(assumptions);
             ValidateAgentLines(questions); ValidateAgentText(nextAction, 1000);
             return TaskKnowledge(taskKey).SetWorkingSetAsync(new(expectedRevision + 1, goal, facts, assumptions, questions,
-                nextAction, DateTimeOffset.UtcNow.AddHours(24)), expectedRevision, requestKey, cancellationToken);
+                nextAction, DateTimeOffset.UtcNow.AddHours(24)), expectedRevision, requestKey,
+                working => ValidateWorkingContextBudget(working, taskKey), cancellationToken);
         });
 
     /// <summary>Returns source-safe review proposals; it never deletes or mutates canonical content.</summary>
@@ -245,7 +252,6 @@ public sealed partial class LocalAgMemoryMcpRuntime
                 "presentation_unavailable" or "procedure_unavailable" or "source_unavailable" or "occurrence_unavailable" => "reference_unavailable",
                 "foundation_protected" => "authority_unavailable",
                 "invalid_transition" => "invalid_argument",
-                "journal_migration_required" => "migration_required",
                 "request_conflict" or "revision_conflict" => error.Message,
                 _ => null
             };

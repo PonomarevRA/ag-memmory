@@ -7,7 +7,7 @@ namespace AgMemory.AgentSetup;
 /// <summary>Immutable installation resources embedded in both standalone compositions; no checkout or network is required.</summary>
 public static class AgentSkillPackage
 {
-    public const string Version = "2.1.0";
+    public const string Version = "2.2.0";
     private static readonly string[] Names = ["SKILL.md", "references/knowledge-workflows.md", "references/installation.md", "agents/openai.yaml"];
     private static readonly IReadOnlyDictionary<string, string> Texts = Load();
     private static readonly Lazy<byte[]> Zip = new(BuildArchive);

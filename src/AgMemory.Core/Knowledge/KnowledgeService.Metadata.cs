@@ -38,7 +38,12 @@ public sealed partial class KnowledgeService
 
     /// <summary>Publishes one shared-authority L2 working set. It does not confer private participant identity.</summary>
     public Task<KnowledgeMutationResult> SetWorkingSetAsync(KnowledgeWorkingSet working, long expectedRevision,
-        string requestKey, CancellationToken cancellationToken = default)
+        string requestKey, CancellationToken cancellationToken = default) =>
+        SetWorkingSetAsync(working, expectedRevision, requestKey, null, cancellationToken);
+
+    /// <summary>Applies a transport's packing validation to new writes only, after replay and revision checks.</summary>
+    public Task<KnowledgeMutationResult> SetWorkingSetAsync(KnowledgeWorkingSet working, long expectedRevision,
+        string requestKey, Action<KnowledgeWorkingSet>? validateForRead, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(working);
         Text(working.Goal, 1000); Text(working.NextAction, 1000);
@@ -48,8 +53,10 @@ public sealed partial class KnowledgeService
             Revision(state.WorkingSet?.Revision ?? 0, expectedRevision);
             if (working.ExpiresAtUtc.Offset != TimeSpan.Zero || working.ExpiresAtUtc <= now || working.ExpiresAtUtc > now.AddHours(24))
                 throw new ArgumentException("invalid_argument");
-            // The proposed state is a private clone; only a successful aggregate CAS publishes this set.
-            state.WorkingSet = working with { Revision = expectedRevision + 1 };
+            // The proposed state is detached; only a successful aggregate CAS publishes this set.
+            var next = working with { Revision = expectedRevision + 1 };
+            validateForRead?.Invoke(next);
+            state.WorkingSet = next;
             return new("updated", "working", expectedRevision + 1);
         }, cancellationToken);
     }
