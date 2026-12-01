@@ -1,0 +1,36 @@
+name: Sync GitHub Wiki
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'README.md'
+      - 'README.en.md'
+      - 'docs/knowledge-retrieval-and-lifecycle.md'
+      - 'docs/memory/mcp-chains.md'
+      - 'docs/memory/backup-policy.md'
+      - 'docs/desktop/distribution.md'
+      - 'scripts/sync_project_wiki.py'
+      - '.github/workflows/sync-github-wiki.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: vars.WIKI_SYNC_ENABLED == 'true' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Publish versioned Markdown
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN }}
+          WIKI_PAGES: '{"README.md":"Home.md","README.en.md":"Home-en.md","docs/knowledge-retrieval-and-lifecycle.md":"Knowledge-retrieval-and-lifecycle.md","docs/memory/mcp-chains.md":"MCP-chains.md","docs/memory/backup-policy.md":"Backup-policy.md","docs/desktop/distribution.md":"Desktop-distribution.md"}'
+        run: python3 scripts/sync_project_wiki.py
