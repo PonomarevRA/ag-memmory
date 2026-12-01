@@ -42,6 +42,12 @@ Keys are nonsecret ASCII letters/digits/underscores/hyphens, at most 100 charact
 
 ## Optional task, evidence and transfer tools
 
+`task_resume` reads a named task's goal, next action, expiry and L2 revision without
+searching canonical or warm records. AG Tasks supplies the stable label as
+`resumeCard.memoryTaskKey`. Read the exact key and use AG Tasks for the current result,
+review and artifact links. AgMemory's active summary is agent-reported; `expired` and
+`missing` responses contain no working text. The read leaves storage and expiry unchanged.
+
 Only use tools actually advertised by the current connection. task_context/task_working_update take one symbolic taskKey within existing authority. Read that task's WorkingSetRevision even after expiry. When capabilities advertise `MaximumRetainedTaskWorkingProfiles`, the active and retained limits are separate. Expired L2 frees an active slot and preserves its revision and replay receipts. A `capacity_exceeded` response calls for checking `TaskWorkingCapacity` before retrying. Earlier servers may count all profiles against their active limit. Search mode with a nonempty query can recover the revision of a previously accepted oversized set. Canonical sources and warm residency remain shared within configured authority.
 
 memory_evidence rechecks a current citation. It returns LegacyUnknown for records without structured claims; no observation or effective date is inferred from content. Raw evidence HasConflict=null means conflict analysis was not performed. Use memory_claims for an explicit tuple/time question.

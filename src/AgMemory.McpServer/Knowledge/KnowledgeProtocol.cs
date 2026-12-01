@@ -18,6 +18,14 @@ public sealed record KnowledgeContextView(IReadOnlyList<KnowledgeContextItem> It
     public string? TaskKey { get; init; }
 }
 public sealed record KnowledgeReviewView(string CitationRef, long Revision, string Reason, bool WarmExcluded);
+
+/// <summary>Task-scoped L2 continuation metadata; the agent's summary does not establish task acceptance.</summary>
+public sealed record KnowledgeTaskResumeView(string TaskKey, string State, long WorkingSetRevision,
+    string? Goal, string? NextAction, DateTimeOffset? ExpiresAtUtc)
+{
+    public string Source => "agent_reported_task_working_set";
+}
+
 public sealed record KnowledgeCapabilitiesView(string SchemaVersion, string ProfileRef, string[] Operations,
     string WorkingAuthority, string TaskIdentity, bool HumanFeedback, bool FoundationApproval, bool VerifiedSuccess,
     int MaximumContextBudget, string CleanupMode)

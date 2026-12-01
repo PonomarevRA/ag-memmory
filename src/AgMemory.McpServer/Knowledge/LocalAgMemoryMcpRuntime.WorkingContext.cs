@@ -31,6 +31,21 @@ public sealed partial class LocalAgMemoryMcpRuntime
         CancellationToken cancellationToken = default) =>
         WorkingContextCoreAsync(taskKey ?? string.Empty, query, budget, mode, maxCards, queryFacets, cancellationToken);
 
+    /// <summary>Read the exact task's continuation hint without resolving canonical sources or exposing expired content.</summary>
+    public Task<AgentResponse<KnowledgeTaskResumeView>> TaskResumeAsync(string taskKey,
+        CancellationToken cancellationToken = default) => SafeKnowledgeAsync(async () =>
+    {
+        KnowledgeProfileIdentity.ValidateTaskKey(taskKey);
+        var state = await TaskKnowledge(taskKey).GetAsync(cancellationToken).ConfigureAwait(false);
+        var working = state.WorkingSet;
+        if (working is null)
+            return new KnowledgeTaskResumeView(taskKey, "missing", 0, null, null, null);
+        if (working.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+            return new KnowledgeTaskResumeView(taskKey, "expired", working.Revision, null, null, working.ExpiresAtUtc);
+        return new KnowledgeTaskResumeView(taskKey, "active", working.Revision, working.Goal, working.NextAction,
+            working.ExpiresAtUtc);
+    });
+
     /// <summary>Shares source validation and packing; explicit task requests never fall back to unrelated legacy L2.</summary>
     private Task<AgentResponse<KnowledgeContextView>> WorkingContextCoreAsync(string? taskKey, string query, int budget,
         string mode, int maxCards, string[]? queryFacets, CancellationToken cancellationToken) => SafeKnowledgeAsync(async () =>

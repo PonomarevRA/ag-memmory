@@ -70,6 +70,10 @@ public sealed class KnowledgeTransportTests
             Assert.Equal(JsonValueKind.Null, taskUpdate.GetProperty("Error").ValueKind);
             var taskContext = await Call("task_context", new() { ["taskKey"] = "wire-task" });
             Assert.Equal("Task wire goal", taskContext.GetProperty("Data").GetProperty("WorkingSet").GetProperty("Goal").GetString());
+            var resume = (await Call("task_resume", new() { ["taskKey"] = "wire-task" })).GetProperty("Data");
+            Assert.Equal("active", resume.GetProperty("State").GetString());
+            Assert.Equal("Continue task", resume.GetProperty("NextAction").GetString());
+            Assert.Equal("agent_reported_task_working_set", resume.GetProperty("Source").GetString());
             var otherTask = await Call("task_context", new() { ["taskKey"] = "wire-other" });
             Assert.Equal(JsonValueKind.Null, otherTask.GetProperty("Data").GetProperty("WorkingSet").ValueKind);
             var compact = await Call("task_context_compact", new()

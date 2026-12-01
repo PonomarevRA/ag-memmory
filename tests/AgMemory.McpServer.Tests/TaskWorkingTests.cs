@@ -37,6 +37,13 @@ public sealed class TaskWorkingTests : IDisposable
         Assert.Equal("Updated legacy", (await reopened.WorkingContextAsync("")).Data!.WorkingSet!.Goal);
         Assert.Null((await reopened.TaskContextAsync("MEM-29")).Data!.WorkingSet);
         Assert.Null((await reopened.TaskContextAsync("MEM-27", "unmatched", mode: "search")).Data!.WorkingSet);
+        var resume = (await reopened.TaskResumeAsync("MEM-27")).Data!;
+        Assert.Equal("active", resume.State);
+        Assert.Equal("Check rank", resume.NextAction);
+        Assert.Equal(2, resume.WorkingSetRevision);
+        var missing = (await reopened.TaskResumeAsync("MEM-29")).Data!;
+        Assert.Equal("missing", missing.State);
+        Assert.Null(missing.NextAction);
     }
 
     /// <summary>An expired task hides content but retains its revision, so an old writer cannot recreate revision one.</summary>
@@ -52,6 +59,11 @@ public sealed class TaskWorkingTests : IDisposable
         var expired = (await runtime.TaskContextAsync("MEM-28")).Data!;
         Assert.Null(expired.WorkingSet);
         Assert.Equal(1, expired.WorkingSetRevision);
+        var resume = (await runtime.TaskResumeAsync("MEM-28")).Data!;
+        Assert.Equal("expired", resume.State);
+        Assert.Equal(1, resume.WorkingSetRevision);
+        Assert.Null(resume.Goal);
+        Assert.Null(resume.NextAction);
         var replay = await runtime.TaskWorkingAsync("MEM-28", "Expired goal", [], [], [], "Old next", 0, "expired");
         Assert.Equal("replayed", replay.Data!.Outcome);
         Assert.Equal(1, replay.Data.Revision);
@@ -71,6 +83,7 @@ public sealed class TaskWorkingTests : IDisposable
     {
         await using var runtime = new LocalAgMemoryMcpRuntime(Configuration);
         Assert.Equal("invalid_argument", (await runtime.TaskContextAsync(taskKey!)).Error!.Code);
+        Assert.Equal("invalid_argument", (await runtime.TaskResumeAsync(taskKey!)).Error!.Code);
         Assert.False(Directory.Exists(_path));
     }
 

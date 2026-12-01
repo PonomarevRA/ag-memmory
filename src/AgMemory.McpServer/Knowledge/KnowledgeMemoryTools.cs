@@ -87,6 +87,12 @@ public sealed class KnowledgeMemoryTools(LocalAgMemoryMcpRuntime memory)
         CancellationToken cancellationToken = default) => JsonSerializer.Serialize(
             await memory.TaskContextCompactAsync(taskKey, query, budget, mode, maxCards, queryFacets, cancellationToken).ConfigureAwait(false));
 
+    /// <summary>Expose a read-only continuation view for the caller's exact task label.</summary>
+    [McpServerTool(Name = "task_resume", ReadOnly = true, OpenWorld = false)]
+    [Description("Read the goal and next action from the explicit task's active L2 working set. For AG Tasks use resumeCard.memoryTaskKey. Returns active, expired, or missing and preserves the CAS fence. This agent-reported context does not establish a reviewed Tasks result.")]
+    public async Task<string> TaskResumeAsync(string taskKey, CancellationToken cancellationToken = default) => JsonSerializer.Serialize(
+        await memory.TaskResumeAsync(taskKey, cancellationToken).ConfigureAwait(false));
+
     [McpServerTool(Name = "task_working_update", Idempotent = true, OpenWorld = false)]
     [Description("CAS-update named task L2 for 24h. Read task_context.WorkingSetRevision first, including after expiry. Keep requestKey on retry. Up to 128 active tasks and 1024 retained documents per store. Expiry frees an active slot and preserves replay. Labels confer no authorization or private-agent identity.")]
     public async Task<string> TaskWorkingAsync(string taskKey, string goal, string[] facts, string[] assumptions,

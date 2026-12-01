@@ -42,7 +42,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         return new KnowledgeCapabilitiesView("agmemory-knowledge-v1", _agentReferences.Value.ProfileRef,
             ["memory_metadata", "memory_procedures", "memory_procedure", "memory_occurrence", "memory_application",
              "memory_present", "memory_feedback", "memory_occurrence_update", "working_update", "working_context",
-             "task_working_update", "task_context", "task_context_compact", "memory_claim", "memory_claims", "memory_evidence",
+             "task_working_update", "task_context", "task_context_compact", "task_resume", "memory_claim", "memory_claims", "memory_evidence",
              "memory_procedure_facets", "memory_procedure_discovery", "memory_shared_procedure_discovery", "memory_shared_procedure_publish",
              "memory_review", "memory_warm_exclude",
              "memory_temporary_note_create", "memory_temporary_notes", "memory_temporary_note_read",
