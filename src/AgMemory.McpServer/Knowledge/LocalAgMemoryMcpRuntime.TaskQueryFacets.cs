@@ -32,8 +32,17 @@ public sealed partial class LocalAgMemoryMcpRuntime
         foreach (var facet in facets)
             channels.Add((await SearchAgentCandidatesAsync(eligibility, facet, poolSize, cancellationToken)
                 .ConfigureAwait(false)).Items);
-        channels.Add((await SearchAgentCandidatesAsync(eligibility, query, poolSize, cancellationToken)
-            .ConfigureAwait(false)).Items);
+        var primary = await SearchAgentCandidatesAsync(eligibility, query, poolSize, cancellationToken).ConfigureAwait(false);
+        if (_configuration.UseProjectCompactRanking)
+        {
+            var ordered = CompactProjectRanking.Prioritize(query, primary.Items);
+            if (facets.Count == 0) return ordered.Items;
+            channels.Insert(0, ordered.Items);
+            // Competing versions and complementary evidence must survive unrelated facets.
+            if (ordered.ReserveSecond) channels.Insert(1, [ordered.Items[1]]);
+        }
+        else
+            channels.Add(primary.Items);
 
         var ranked = new List<MemoryLexicalRecallItem>(poolSize);
         var ids = new HashSet<string>(StringComparer.Ordinal);

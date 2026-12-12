@@ -44,7 +44,10 @@ public sealed partial class LanceDbMemoryStore
                     if (!ranked.TryGetValue(id, out var candidate) || candidate.Content != content) continue;
                     var type = ParseEnum<MemoryRecordType>(Required(batch, "record_type", row));
                     var updatedAt = ParseUtc(Required(batch, "updated_at_utc", row));
-                    sources[id] = ReadRecallSource(batch, row, candidate.Id, type, content, updatedAt);
+                    var source = ReadRecallSource(batch, row, candidate.Id, type, content, updatedAt);
+                    // A concurrent reinforcement can change the revision without changing the text.
+                    if (eligibility.RequireStableRecallRevision && candidate.RankedRevision != source.Revision) continue;
+                    sources[id] = source;
                 }
             }
             var ordered = new List<MemoryRecallSource>(sources.Count);

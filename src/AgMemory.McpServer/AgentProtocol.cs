@@ -18,6 +18,8 @@ public sealed record AgentCapabilities(string ProfileRef, string RetrievalMode, 
     public string? QueryAliasesVersion { get; init; }
     public int MaximumQueryChannels { get; init; } = 1;
     public string RecallIndex { get; init; } = "disabled";
+    /// <summary>Indicates that memory_remember accepts includeCitation without changing its default receipt.</summary>
+    public bool SupportsRememberCitation => true;
 }
 public sealed record AgentMemory(string Type, string Content, string CitationRef, long Revision, DateTimeOffset UpdatedAt);
 public sealed record AgentContext(IReadOnlyList<AgentMemory> Items, int OmittedCandidateCount, int EstimatedTokenCost, string EstimationMethod);

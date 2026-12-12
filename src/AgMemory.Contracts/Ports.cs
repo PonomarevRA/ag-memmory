@@ -229,6 +229,10 @@ public sealed record MemorySearchEligibility(
     IReadOnlySet<MemoryRecordType>? Types,
     DateTimeOffset AsOfUtc)
 {
+    /// <summary>Opt-in canonical revision fence between candidate scoring and current-source hydration.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool RequireStableRecallRevision { get; init; }
+
     public MemoryLifecycleStatus RequiredLifecycleStatus => MemoryLifecycleStatus.Active;
 
     public bool ExcludesExpiredRecords => true;

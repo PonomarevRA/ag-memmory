@@ -8,7 +8,7 @@ AgMemory is local long-term memory for AI agents. Save facts, outcomes and proce
 
 Search loaded cards in the knowledge catalogue and open a procedure to see its steps. Agents in different projects that use the same local store and tenant can publish and discover shared solutions through their regular MCP connections. [How the shared library works](docs/knowledge-retrieval-and-lifecycle.md#shared-procedure-library-across-projects).
 
-Current stable version is **1.8.2**. [Changes and upgrade notes](docs/releases/1.8.2.md).
+Current stable version is **1.8.3**. [Changes and upgrade notes](docs/releases/1.8.3.md).
 
 Agents can save and reuse MCP call sequences with bindings to task inputs and earlier results. [MCP chains](docs/memory/mcp-chains.md).
 

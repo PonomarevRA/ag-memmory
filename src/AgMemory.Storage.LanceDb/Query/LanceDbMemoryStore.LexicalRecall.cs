@@ -11,6 +11,12 @@ public sealed partial class LanceDbMemoryStore
         ["id", "record_type", "canonical_text", "importance", "confidence", "updated_at_utc", "deduplication_key"];
     private static readonly string[] IndexedContextColumns = [..LexicalRecallColumns, "version", "expires_at_utc"];
 
+    private static readonly string[] VersionedRecallColumns = [..LexicalRecallColumns, "version"];
+
+    /// <summary>Keep the original seven-column scan for readers that allow same-content reinforcement.</summary>
+    private static string[] RecallColumns(MemorySearchEligibility eligibility) =>
+        eligibility.RequireStableRecallRevision ? VersionedRecallColumns : LexicalRecallColumns;
+
     /// <summary>
     /// Streams the exact active, unexpired scope through the existing lexical scorer, retaining at most ten candidates.
     /// Work remains one O(N) eligible-row scan; memory is one capped Arrow batch, tokenization of one row and the top limit.
@@ -44,8 +50,9 @@ public sealed partial class LanceDbMemoryStore
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
         var terms = Tokenize(query);
+        var columns = RecallColumns(eligibility);
         if (terms.Count == 0 || eligibility.Types is { Count: 0 })
-            return new([], new(0, 0, 0, 0, LexicalRecallColumns.Length));
+            return new([], new(0, 0, 0, 0, columns.Length));
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -59,7 +66,7 @@ public sealed partial class LanceDbMemoryStore
                 await table.Checkout(await table.Version().ConfigureAwait(false)).ConfigureAwait(false);
                 statistics = await ReadRecallStatisticsAsync(table, eligibility, terms, cancellationToken).ConfigureAwait(false);
             }
-            using var scan = table.Query().Select(LexicalRecallColumns).Where(BuildEligibilityPredicate(eligibility));
+            using var scan = table.Query().Select(columns).Where(BuildEligibilityPredicate(eligibility));
             using var reader = await scan.ToBatches(maxBatchLength: LexicalRecallBatchRows).ConfigureAwait(false);
             var best = new List<LexicalRecallCandidate>(limit);
             long rowsScanned = 0;
@@ -73,7 +80,7 @@ public sealed partial class LanceDbMemoryStore
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         rowsScanned++;
-                        RetainLexicalRecallCandidate(batch, row, terms, limit, best, statistics);
+                        RetainLexicalRecallCandidate(batch, row, terms, limit, best, statistics, eligibility.RequireStableRecallRevision);
                     }
                 }
             }
@@ -87,7 +94,7 @@ public sealed partial class LanceDbMemoryStore
                 if (seen.Add(candidate.DeduplicationKey)) items.Add(candidate.Item);
             }
             return new(items, new(rowsScanned + (statistics?.Documents ?? 0), maximumBatchRows, best.Count,
-                useBm25 ? 2 : 1, LexicalRecallColumns.Length));
+                useBm25 ? 2 : 1, columns.Length));
         }
         finally { _gate.Release(); }
     }
@@ -99,7 +106,7 @@ public sealed partial class LanceDbMemoryStore
         IReadOnlyList<string> terms,
         int limit,
         List<LexicalRecallCandidate> best,
-        Bm25RecallStatistics? statistics)
+        Bm25RecallStatistics? statistics, bool captureRevision)
     {
         var content = Required(batch, "canonical_text", row);
         var score = statistics is null ? LexicalScore(content, terms) : statistics.Score(content);
@@ -113,7 +120,7 @@ public sealed partial class LanceDbMemoryStore
             position++;
         }
         if (position >= limit) return;
-        var item = ReadRecallProjection(batch, row, score);
+        var item = ReadRecallProjection(batch, row, score, captureRevision);
         var candidate = new LexicalRecallCandidate(item, item.DeduplicationKey!);
         // Remove before inserting so even the temporary candidate collection never exceeds the requested limit.
         if (best.Count == limit) best.RemoveAt(best.Count - 1);
@@ -121,7 +128,7 @@ public sealed partial class LanceDbMemoryStore
     }
 
     /// <summary>Validates the allowlisted canonical projection shared by streaming recall and index candidate verification.</summary>
-    private static MemoryLexicalRecallItem ReadRecallProjection(RecordBatch batch, int row, double score)
+    private static MemoryLexicalRecallItem ReadRecallProjection(RecordBatch batch, int row, double score, bool captureRevision)
     {
         var importance = double.Parse(Required(batch, "importance", row), CultureInfo.InvariantCulture);
         var confidence = double.Parse(Required(batch, "confidence", row), CultureInfo.InvariantCulture);
@@ -133,7 +140,10 @@ public sealed partial class LanceDbMemoryStore
         memoryId.Validate(nameof(memoryId));
         return new MemoryLexicalRecallItem(memoryId, type, Required(batch, "canonical_text", row), importance, confidence,
             ParseUtc(Required(batch, "updated_at_utc", row)), score)
-        { DeduplicationKey = Required(batch, "deduplication_key", row) };
+        {
+            DeduplicationKey = Required(batch, "deduplication_key", row),
+            RankedRevision = captureRevision ? long.Parse(Required(batch, "version", row), CultureInfo.InvariantCulture) : null
+        };
     }
 
     private sealed record LexicalRecallCandidate(MemoryLexicalRecallItem Item, string DeduplicationKey);

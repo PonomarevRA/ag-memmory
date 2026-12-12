@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using AgMemory.ActivityJournal;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgMemory.Contracts;
 using AgMemory.Core;
 using AgMemory.Storage.LanceDb;
@@ -16,6 +17,9 @@ public sealed record LocalAgMemoryMcpConfiguration(string StoragePath, ActorId A
     public string? KnowledgeTeamId { get; init; }
     /// <summary>Opt-in BM25 ranking; false preserves the installed lexical-overlap behavior.</summary>
     public bool UseBm25Recall { get; init; }
+    /// <summary>Restricts the optional project-aware experiment to compact task searches.</summary>
+    public bool UseProjectCompactRanking { get; init; }
+    public const string CompactRankingVariable = "AGMEMORY_COMPACT_RANKING";
     /// <summary>Bounded packaged RU/EN aliases; operators can disable expansion independently of lexical/BM25 ranking.</summary>
     public bool UseQueryAliases { get; init; } = true;
     public const string QueryAliasesVariable = "AGMEMORY_QUERY_ALIASES";
@@ -50,6 +54,7 @@ public sealed record LocalAgMemoryMcpConfiguration(string StoragePath, ActorId A
         {
             UsageAudit = LocalMcpUsageAuditConfiguration.FromEnvironment(),
             ActivityDataDirectory = ActivityIdentity.DataDirectory(),
+            UseProjectCompactRanking = ParseCompactRanking(Environment.GetEnvironmentVariable(CompactRankingVariable)),
             UseBm25Recall = ParseRecallRanking(Environment.GetEnvironmentVariable(RecallRankingVariable)),
             UseRecallIndex = ParseQueryAliases(Environment.GetEnvironmentVariable(RecallIndexVariable)),
             UseQueryAliases = ParseQueryAliases(Environment.GetEnvironmentVariable(QueryAliasesVariable))
@@ -61,6 +66,14 @@ public sealed record LocalAgMemoryMcpConfiguration(string StoragePath, ActorId A
         null or "" or "on" or "v1" => true,
         "off" or "none" => false,
         _ => throw new ArgumentException("Query aliases must be on, v1, off or none.", nameof(value))
+    };
+
+    /// <summary>Preserves the default order and rejects unknown experiment names on process startup.</summary>
+    public static bool ParseCompactRanking(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "off" or "legacy" => false,
+        "project-v1" => true,
+        _ => throw new ArgumentException("Compact ranking must be off, legacy or project-v1.", nameof(value))
     };
 
     /// <summary>Rejects unknown ranking settings rather than silently claiming semantic retrieval.</summary>
@@ -186,8 +199,15 @@ public sealed partial class LocalAgMemoryMcpRuntime : IAsyncDisposable
     /// <summary>Persists validated memory and audits only safe counts, never a descriptor of the memory content.</summary>
     public Task<MemoryRememberReceipt> RememberAsync(string content, string memoryType, double importance, double confidence,
         IReadOnlyList<string>? entities, CancellationToken cancellationToken) =>
+        RememberAsync(content, memoryType, importance, confidence, entities, false, cancellationToken);
+
+    /// <summary>
+    /// Observes one write. The optional citation affects only the response and never changes replay identity.
+    /// </summary>
+    internal Task<MemoryRememberReceipt> RememberAsync(string content, string memoryType, double importance, double confidence,
+        IReadOnlyList<string>? entities, bool includeCitation, CancellationToken cancellationToken) =>
         ObserveAsync(UsageAuditOperation.Remember, "",
-            () => RememberCoreAsync(content, memoryType, importance, confidence, entities, cancellationToken), _ => new(1));
+            () => RememberCoreAsync(content, memoryType, importance, confidence, entities, includeCitation, cancellationToken), _ => new(1));
 
     /// <summary>Validates a symbolic record type and persists or reinforces normalized content; identical input replays safely.</summary>
     private async Task<MemoryRememberReceipt> RememberCoreAsync(
@@ -196,6 +216,7 @@ public sealed partial class LocalAgMemoryMcpRuntime : IAsyncDisposable
         double importance,
         double confidence,
         IReadOnlyList<string>? entities,
+        bool includeCitation,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(content) || content.Length > 6_000)
@@ -235,7 +256,31 @@ public sealed partial class LocalAgMemoryMcpRuntime : IAsyncDisposable
         if (result.Error is not null || result.Outcome == RememberOutcome.Failed)
             throw new InvalidOperationException("AgMemory could not persist the memory.");
         if (result.Memory is not null) _activity?.Target(result.Memory.Id.Value);
-        return new MemoryRememberReceipt(result.Outcome.ToString());
+        var receipt = new MemoryRememberReceipt(result.Outcome.ToString());
+        return includeCitation ? WithWriteCitation(receipt, result.Memory, type, canonical) : receipt;
+    }
+
+    /// <summary>
+    /// Cites the committed revision or the current record read by the replay transaction.
+    /// A later resolve or metadata write checks the revision again, including after a concurrent correction.
+    /// </summary>
+    private MemoryRememberReceipt WithWriteCitation(MemoryRememberReceipt receipt, MemoryRecord? record,
+        MemoryRecordType type, string canonical)
+    {
+        // A replay can refer to an expired or retracted source. Never substitute a similar search hit.
+        if (record is null || record.Scope != _configuration.Scope || !IsActive(record)) return receipt;
+        if (record.Type != type || record.CanonicalText != canonical) return receipt;
+
+        try
+        {
+            var citation = _agentReferences.Value.Issue(record.Id.Value, record.Version, record.ExpiresAt, DateTimeOffset.UtcNow);
+            return receipt with { CitationRef = citation, Revision = record.Version };
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            // The command already succeeded. An unavailable local encryption key must not invite another write.
+            return receipt;
+        }
     }
 
     /// <summary>Counts active, unexpired records in the configured exact scope without loading memory content.</summary>
@@ -332,5 +377,13 @@ public sealed partial class LocalAgMemoryMcpRuntime : IAsyncDisposable
 }
 
 public sealed record MemoryRecallItem(string Type, string Content, double Importance, double Confidence, DateTimeOffset UpdatedAt);
-public sealed record MemoryRememberReceipt(string Outcome);
+/// <summary>Legacy receipts contain only Outcome. The two optional fields are issued together.</summary>
+public sealed record MemoryRememberReceipt(string Outcome)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CitationRef { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Revision { get; init; }
+}
 public sealed record MemoryMcpStatus(string Status, int ActiveMemoryCount);

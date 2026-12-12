@@ -52,7 +52,7 @@ public sealed class McpUsageAuditTransportTests
                     "memory_occurrence_update", "memory_present", "memory_procedure", "memory_procedure_discovery", "memory_procedure_facets", "memory_procedures", "memory_recall",
                     "memory_remember", "memory_resolve", "memory_review", "memory_shared_procedure_discovery", "memory_shared_procedure_publish", "memory_skill", "memory_status",
                     "memory_temporary_note_create", "memory_temporary_note_read", "memory_temporary_notes", "memory_warm_exclude",
-                    "task_context", "task_context_compact", "task_working_update", "working_context", "working_update"
+                    "task_context", "task_context_compact", "task_resume", "task_working_update", "working_context", "working_update"
                 ];
                 Assert.Equal(expectedTools, tools.Select(tool => tool.Name).Order().ToArray());
                 Assert.All(tools, tool =>

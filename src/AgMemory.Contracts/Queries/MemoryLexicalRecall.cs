@@ -12,6 +12,10 @@ public sealed record MemoryLexicalRecallItem(
 {
     /// <summary>Internal provider identity for cross-channel deduplication; adapters omit it from agent wire projections.</summary>
     public string? DeduplicationKey { get; init; }
+
+    /// <summary>Set only by revision-fenced canonical reads. A cache entry cannot supply this value.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? RankedRevision { get; init; }
 }
 
 /// <summary>Measured query work, including bounded indexed document retrieval; diagnostics stay outside MCP responses.</summary>

@@ -101,7 +101,7 @@ public sealed partial class LanceDbMemoryStore
         var candidates = new Dictionary<string, MemoryLexicalRecallItem>(StringComparer.Ordinal);
         foreach (var candidate in page.Items) candidates[candidate.Id.Value] = candidate;
         var ids = string.Join(",", candidates.Keys.Select(Literal));
-        var columns = sources is null ? LexicalRecallColumns : IndexedContextColumns;
+        var columns = sources is null ? RecallColumns(eligibility) : IndexedContextColumns;
         using var scan = table.Query().Select(columns).Where($"({BuildEligibilityPredicate(eligibility)}) AND id IN ({ids})");
         using var reader = await scan.ToBatches(maxBatchLength: 64).ConfigureAwait(false);
         var current = new Dictionary<string, (MemoryLexicalRecallItem Item, MemoryRecallSource? Source)>(StringComparer.Ordinal);
@@ -116,7 +116,7 @@ public sealed partial class LanceDbMemoryStore
                 token.ThrowIfCancellationRequested(); rows++;
                 var id = Required(batch, "id", row);
                 if (!candidates.TryGetValue(id, out var candidate) || candidate.Content != Required(batch, "canonical_text", row)) continue;
-                var item = ReadRecallProjection(batch, row, candidate.Score);
+                var item = ReadRecallProjection(batch, row, candidate.Score, eligibility.RequireStableRecallRevision);
                 var source = sources is null ? null : ReadRecallSource(batch, row, item.Id, item.Type, item.Content, item.UpdatedAt);
                 current[id] = (item, source);
             }

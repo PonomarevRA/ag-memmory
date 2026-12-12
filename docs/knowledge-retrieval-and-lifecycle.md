@@ -2,6 +2,22 @@
 
 The existing `agmemory-agent-v2` and `agmemory-knowledge-v1` envelopes remain unchanged. New tools are additive and must be negotiated from capabilities; a package version never substitutes for discovery. Legacy `memory_recall`, `memory_context`, `working_context` and `working_update` retain their arguments and wire projections. The default ranker remains lexical overlap; BM25 is opt-in.
 
+## Classify a newly remembered result
+
+When `memory_capabilities.Data.SupportsRememberCitation` is true and the live tool schema
+advertises `includeCitation`, pass `includeCitation=true` to `memory_remember`. The usual
+`Outcome` can then be accompanied by `CitationRef` and `Revision` for the committed
+canonical record. The default response still contains only `Outcome`. Enabling this
+option leaves the write identity unchanged. A replay cites the current eligible
+revision of that same record, which may have been reinforced since the first write.
+
+Use the returned reference directly with `memory_metadata` when classification is
+justified. Source revision and metadata revision are independent. The metadata
+operation rechecks eligibility and rejects stale references. If the optional pair
+is missing or no longer resolves, keep the successful receipt and use a focused
+`memory_context` lookup to verify the exact record. Do not retry a successful write
+to obtain a citation. Inactive records and unavailable local keys can cause omission.
+
 ## Retrieval
 
 `AGMEMORY_QUERY_ALIASES=on` enables the packaged, reviewable `recall-aliases/v1` RU/EN dictionary. It is bounded to three expansions plus the original query. Acronyms such as `AFTER` are case-sensitive and respect ordinary/typographic quotation boundaries. Ordinary `after` is not expanded. Unknown wording remains lexical; this is not semantic search. `off` restores literal queries, including legacy queries longer than1000 characters.

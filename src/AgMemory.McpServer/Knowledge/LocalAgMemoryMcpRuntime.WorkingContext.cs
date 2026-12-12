@@ -29,7 +29,8 @@ public sealed partial class LocalAgMemoryMcpRuntime
     public Task<AgentResponse<KnowledgeContextView>> TaskContextCompactAsync(string taskKey, string query = "",
         int budget = 2048, string mode = "working", int maxCards = 3, string[]? queryFacets = null,
         CancellationToken cancellationToken = default) =>
-        WorkingContextCoreAsync(taskKey ?? string.Empty, query, budget, mode, maxCards, queryFacets, cancellationToken);
+        WorkingContextCoreAsync(taskKey ?? string.Empty, query, budget, mode, maxCards, queryFacets, cancellationToken,
+            _configuration.UseProjectCompactRanking);
 
     /// <summary>Read the exact task's continuation hint without resolving canonical sources or exposing expired content.</summary>
     public Task<AgentResponse<KnowledgeTaskResumeView>> TaskResumeAsync(string taskKey,
@@ -48,7 +49,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
 
     /// <summary>Shares source validation and packing; explicit task requests never fall back to unrelated legacy L2.</summary>
     private Task<AgentResponse<KnowledgeContextView>> WorkingContextCoreAsync(string? taskKey, string query, int budget,
-        string mode, int maxCards, string[]? queryFacets, CancellationToken cancellationToken) => SafeKnowledgeAsync(async () =>
+        string mode, int maxCards, string[]? queryFacets, CancellationToken cancellationToken, bool projectRanking = false) => SafeKnowledgeAsync(async () =>
     {
         if (query is null || query.Length > 1000 || budget is < 256 or > MaximumWorkingContextBudget || mode is not ("working" or "search"))
             throw new ArgumentException("Invalid working context request.");
@@ -66,7 +67,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         IReadOnlyList<MemoryLexicalRecallItem>? ranked = null;
         (int CandidateCount, IReadOnlyList<MemoryRecallSource> Sources)? indexed = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var eligibility = new MemorySearchEligibility(AgentScopes, null, now);
+        var eligibility = new MemorySearchEligibility(AgentScopes, null, now) { RequireStableRecallRevision = projectRanking };
         // An empty request resumes the bounded warm set without scanning the canonical corpus.
         // Query requests must search canonical data: a partial warm hit cannot prove that better answers are absent.
         if (mode == "working" && string.IsNullOrWhiteSpace(query))
@@ -83,7 +84,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         }
         if (!string.IsNullOrWhiteSpace(query))
         {
-            if (facets.Count != 0)
+            if (facets.Count != 0 || projectRanking)
                 ranked = await SearchTaskContextFacetsAsync(eligibility, query, facets, cancellationToken).ConfigureAwait(false);
             else if (_configuration.UseRecallIndex && (!_configuration.UseQueryAliases || RecallQueryAliases.Expand(query).Count == 0))
                 indexed = await _store.SearchIndexedContextAsync(eligibility, query, WorkingContextCandidates,

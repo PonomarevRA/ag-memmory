@@ -1,7 +1,7 @@
 {
   "appId": "agmemory",
   "name": "AgMemory",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "binary": "AgMemoryDesktop",
   "bundleId": "com.ponomarev.agmemory",
   "repository": "PonomarevRA/ag-memmory",

@@ -8,7 +8,7 @@ Retrieve your own procedure/citation/receipt references. Do not pass another age
 
 ## Reuse a procedure
 
-For a recurring operation, search once with `memory_procedures(query, environment, limit=3)`. Environment is an exact applicability label; goal and aliases support alternate wording, not semantic search. Check prerequisites and the current task's authorization before applying advice. Retrieval never authorizes execution.
+Prefer advertised memory_procedure_discovery with confirmed capabilities and limit=3. Only when it is absent use `memory_procedures(query, environment, limit=3)`. Never bypass a negative result or an error. Environment is an exact applicability label; goal and aliases support alternate wording, not semantic search. Check prerequisites and the current task's authorization before applying advice. Retrieval never authorizes execution.
 
 When a reusable approach is new or materially improved, use `memory_procedure` with goal, aliases, applicability, preconditions, compact steps and verification criteria. Reference a reviewed relative runbook instead of saving multiline shell, logs, private hosts or credentials. New procedure: `procedureRef=null`, `expectedRevision=0`. Update with the opaque reference and revision; preserve exact semantic inputs and requestKey on retries. Prior revisions remain linked to historical applications.
 
@@ -18,7 +18,7 @@ For a meaningful new failure retain the Incident/LessonLearned workflow. `memory
 
 ## Share a solution across repositories
 
-If both operations are advertised, search the tenant-local library with `memory_shared_procedure_discovery` and publish a distinct, transferable solution with `memory_shared_procedure_publish`. Ordinary project connections in the same local store and tenant use this library without team configuration. Publish only a generalized card with goal, aliases, applicability, preconditions, steps, verification and a symbolic requestKey. Keep repository details, private links, credentials and local L2 in the project. Repeat the exact payload and key on retry. Discovery returns unverified advice. Project calls cannot edit a library card or use its reference as a project procedure reference.
+Only under explicit authorization and when both operations are advertised, search the tenant-local library with `memory_shared_procedure_discovery` and publish a distinct, transferable solution with `memory_shared_procedure_publish`. Ordinary project connections in the same local store and tenant use this library without team configuration. Publish only a generalized card with goal, aliases, applicability, preconditions, steps, verification and a symbolic requestKey. Keep repository details, private links, credentials and local L2 in the project. Repeat the exact payload and key on retry. Discovery returns unverified advice. Project calls cannot edit a library card or use its reference as a project procedure reference.
 
 ## Working context and feedback
 

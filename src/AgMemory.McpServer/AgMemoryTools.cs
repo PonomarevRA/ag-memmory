@@ -19,6 +19,9 @@ public sealed class AgMemoryTools(LocalAgMemoryMcpRuntime memory)
         return JsonSerializer.Serialize(hits);
     }
 
+    /// <summary>
+    /// Returns only the write outcome unless the client requests an optional citation for subsequent classification.
+    /// </summary>
     [McpServerTool(Name = "memory_remember", Title = "Remember in AgMemory", Destructive = false, Idempotent = true, OpenWorld = false)]
     [Description("Persist a concise reusable fact, constraint, preference, task, procedure, observation, incident, lesson, outcome, summary, or event in the fixed local AgMemory scope. Do not store secrets, raw conversation logs, private reasoning, or Decision records; Decisions require a structured trace unavailable through this tool.")]
     public async Task<string> RememberAsync(
@@ -27,9 +30,10 @@ public sealed class AgMemoryTools(LocalAgMemoryMcpRuntime memory)
         [Description("Importance from 0 through 1.")] double importance = 0.6d,
         [Description("Confidence from 0 through 1.")] double confidence = 0.8d,
         [Description("Optional compact entity labels used for local graph grouping.")] string[]? entities = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        [Description("Return CitationRef and Revision for the eligible record when available. If absent, keep Outcome and use memory_context instead of rewriting.")] bool includeCitation = false)
     {
-        var receipt = await memory.RememberAsync(content, memoryType, importance, confidence, entities, cancellationToken).ConfigureAwait(false);
+        var receipt = await memory.RememberAsync(content, memoryType, importance, confidence, entities, includeCitation, cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Serialize(receipt);
     }
 
