@@ -7,6 +7,9 @@ public sealed partial class LanceDbMemoryStore
     /// <summary>Exposes cumulative wait/hold measurements without making gate ownership externally controllable.</summary>
     public StorageGateStatistics GateStatistics => _gate.Statistics;
 
+    /// <summary>Both scan and indexed reads use this same primary lease, including index-to-scan fallback.</summary>
+    internal long RecallLeaseSequence => _gate.ReleaseSequence;
+
     /// <summary>Retains the highest score then lowest ordinal IDs while scanning only id/text; hydrates at most the requested limit.</summary>
     private async Task<IReadOnlyList<SearchPortCandidate>> SearchGenericLexicalCoreAsync(
         SearchPortRequest request, IReadOnlyList<string> terms, CancellationToken cancellationToken)

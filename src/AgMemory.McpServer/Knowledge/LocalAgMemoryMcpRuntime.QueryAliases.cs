@@ -44,8 +44,26 @@ public sealed partial class LocalAgMemoryMcpRuntime
         return new(selected, work);
     }
 
-    /// <summary>Retains an explicit scan mode for parity/load checks and operator rollback; both providers enforce the same eligibility.</summary>
+    private CompactRecallFlights? _compactReads;
+    internal CompactRecallFlights CompactReads => LazyInitializer.EnsureInitialized(ref _compactReads);
+
+    /// <summary>Coalesce only current, revision-fenced compact reads on this runtime's fixed profile and provider.</summary>
     private Task<MemoryLexicalRecallPage> SearchRecallChannelAsync(MemorySearchEligibility eligibility, string query,
+        int limit, CancellationToken token)
+    {
+        if (!_configuration.UseProjectCompactRanking || !eligibility.RequireStableRecallRevision ||
+            eligibility.Types is not null || eligibility.AuthorizedScopes.Selectors.Count != 1 ||
+            eligibility.AuthorizedScopes.Selectors[0].Scope != _configuration.Scope)
+            return ReadRecallChannelAsync(eligibility, query, limit, token);
+
+        // Only candidate generation shares a live snapshot. Each caller still loads its own L2,
+        // rechecks scope, expiry and revision at hydration, packs its budget and records its audit.
+        var key = new CompactRecallFlights.Key(query, limit, _store.RecallLeaseSequence);
+        return CompactReads.ReadAsync(key, eligibility, ReadRecallChannelAsync, token);
+    }
+
+    /// <summary>Retains an explicit scan mode for parity/load checks and operator rollback; both providers enforce the same eligibility.</summary>
+    private Task<MemoryLexicalRecallPage> ReadRecallChannelAsync(MemorySearchEligibility eligibility, string query,
         int limit, CancellationToken token) => _configuration.UseRecallIndex
             ? _store.SearchIndexedRecallCandidatesAsync(eligibility, query, limit, _configuration.UseBm25Recall, token)
             : _store.SearchRecallCandidatesAsync(eligibility, query, limit, _configuration.UseBm25Recall, token);

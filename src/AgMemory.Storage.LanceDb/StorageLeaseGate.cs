@@ -33,6 +33,10 @@ internal sealed class StorageLeaseGate(string storagePath, string leaseFileName 
     private long _acquisitions;
     private long _waitTicks;
     private long _holdTicks;
+    private long _releaseSequence;
+
+    /// <summary>Local admission fence only. This is neither a database revision nor a cross-process counter.</summary>
+    internal long ReleaseSequence => Interlocked.Read(ref _releaseSequence);
 
     /// <summary>Atomically shares a live local queue and periodically removes dead weak entries without replacing an active gate or waiter.</summary>
     private static SemaphoreSlim GetCoordinator(string path)
@@ -151,6 +155,8 @@ internal sealed class StorageLeaseGate(string storagePath, string leaseFileName 
         var held = Stopwatch.GetTimestamp() - _heldSince;
         var waited = _currentWaitTicks;
         Interlocked.Add(ref _holdTicks, held);
+        // Stop new callers joining this read before a cooperating writer can acquire the file.
+        Interlocked.Increment(ref _releaseSequence);
         _lease?.Dispose();
         _lease = null;
         _local.Release();

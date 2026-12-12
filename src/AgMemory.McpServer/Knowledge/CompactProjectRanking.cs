@@ -1,3 +1,4 @@
+using System.Numerics;
 using AgMemory.Contracts;
 
 namespace AgMemory.McpServer;
@@ -5,85 +6,154 @@ namespace AgMemory.McpServer;
 /// <summary>Orders a bounded primary channel using query evidence only. Authorization and scoring stay with the provider.</summary>
 internal static class CompactProjectRanking
 {
-    // Match the provider's token boundaries so words in unrelated paths never match by substring.
     private const string Separators = " \t\r\n.,;:!?()[]{}/\\-_";
+    private const int ShortQueryTerms = 8;
 
-    private sealed record Match(MemoryLexicalRecallItem Item, HashSet<string> Terms, int Position, bool ExactPhrase);
+    /// <summary>Sort by coverage, phrase, provider score, freshness and finally the original stable position.</summary>
+    private readonly record struct Match(int Index, int Count, bool Phrase, double Score, long Ticks) : IComparable<Match>
+    {
+        public int CompareTo(Match other)
+        {
+            var order = other.Count.CompareTo(Count);
+            if (order == 0) order = other.Phrase.CompareTo(Phrase);
+            if (order == 0) order = other.Score.CompareTo(Score);
+            if (order == 0) order = other.Ticks.CompareTo(Ticks);
+            return order != 0 ? order : Index.CompareTo(other.Index);
+        }
+    }
 
-    /// <summary>
-    /// Prefer joint coverage of named terms and identifiers. Keep numeric-only queries in provider order
-    /// because neither a recent update nor a date alone identifies an experiment.
-    /// </summary>
+    /// <summary>Keep numeric-only queries in provider order. Reuse an already ordered result without copying it.</summary>
     public static (IReadOnlyList<MemoryLexicalRecallItem> Items, bool ReserveSecond) Prioritize(
         string query, IReadOnlyList<MemoryLexicalRecallItem> primary)
     {
         if (primary.Count < 2) return (primary, false);
-        // A number alone cannot select one experiment. Preserve both leads for disambiguation.
-        if (!query.Any(char.IsLetter)) return (primary, true);
-        var terms = new HashSet<string>(query.Split(Separators.ToCharArray(), StringSplitOptions.RemoveEmptyEntries),
-            StringComparer.OrdinalIgnoreCase);
-        var matches = new List<Match>(primary.Count);
-        for (var index = 0; index < primary.Count; index++)
+        if (!HasLetter(query)) return (primary, true);
+
+        Span<Range> ranges = stackalloc Range[ShortQueryTerms];
+        var terms = new QueryTerms(query, ranges);
+        var width = (terms.Count + 63) / 64;
+        var size = checked(width * primary.Count);
+        Span<ulong> coverage = size <= 512 ? stackalloc ulong[size] : new ulong[size];
+        coverage.Clear();
+        Span<Match> matches = primary.Count <= 64 ? stackalloc Match[primary.Count] : new Match[primary.Count];
+        var phrase = query.AsSpan().Trim();
+        for (var i = 0; i < primary.Count; i++)
         {
-            var item = primary[index];
-            var found = MatchingTerms(terms, item.Content);
-            var phrase = found.Count == terms.Count && item.Content.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase);
-            matches.Add(new(item, found, index, phrase));
+            var item = primary[i];
+            var count = terms.MatchCount(item.Content, coverage.Slice(i * width, width));
+            var exact = count == terms.Count && item.Content.AsSpan().Contains(phrase, StringComparison.OrdinalIgnoreCase);
+            matches[i] = new(i, count, exact, item.Score, item.UpdatedAt.UtcTicks);
         }
 
-        matches.Sort(CompareEvidence);
-        // Equally complete candidates may describe different variants despite different BM25 scores.
-        var ambiguous = terms.Count > 0 && matches[1].Terms.Count == terms.Count;
-        var reserveSecond = ambiguous || PromoteComplement(matches);
-        return (matches.ConvertAll(match => match.Item), reserveSecond);
-    }
-
-    /// <summary>Collects distinct original terms without allocating a token string per candidate word.</summary>
-    private static HashSet<string> MatchingTerms(HashSet<string> terms, string text)
-    {
-        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var lookup = terms.GetAlternateLookup<ReadOnlySpan<char>>();
-        var content = text.AsSpan();
-        foreach (var range in content.SplitAny(Separators))
+        matches.Sort();
+        var reserve = matches[1].Count == terms.Count || PromoteComplement(matches, coverage, width);
+        for (var i = 0; i < matches.Length; i++)
         {
-            if (lookup.TryGetValue(content[range].Trim(), out var term)) found.Add(term);
-            if (found.Count == terms.Count) break;
+            if (matches[i].Index == i) continue;
+            var ordered = new MemoryLexicalRecallItem[matches.Length];
+            for (var k = 0; k < matches.Length; k++) ordered[k] = primary[matches[k].Index];
+            return (ordered, reserve);
         }
-        return found;
+        return (primary, reserve);
     }
 
-    /// <summary>Freshness resolves equal coverage, phrase and provider scores. Original position breaks any remaining tie.</summary>
-    private static int CompareEvidence(Match left, Match right)
+    /// <summary>Numbers alone cannot identify a particular experiment.</summary>
+    private static bool HasLetter(string query)
     {
-        var coverage = right.Terms.Count.CompareTo(left.Terms.Count);
-        if (coverage != 0) return coverage;
-        var phrase = right.ExactPhrase.CompareTo(left.ExactPhrase);
-        if (phrase != 0) return phrase;
-        var score = right.Item.Score.CompareTo(left.Item.Score);
-        if (score != 0) return score;
-        var freshness = right.Item.UpdatedAt.CompareTo(left.Item.UpdatedAt);
-        return freshness != 0 ? freshness : left.Position.CompareTo(right.Position);
+        foreach (var c in query)
+            if (char.IsLetter(c)) return true;
+        return false;
     }
 
-    /// <summary>Give a second project or variant a slot before redundant partial answers.</summary>
-    private static bool PromoteComplement(List<Match> matches)
+    /// <summary>Short queries use slices. Longer queries switch to one lookup shared by all candidates.</summary>
+    private readonly ref struct QueryTerms
     {
-        var covered = matches[0].Terms;
+        private readonly ReadOnlySpan<char> _query;
+        private readonly ReadOnlySpan<Range> _ranges;
+        private readonly Dictionary<string, int>? _index;
+        public int Count => _index?.Count ?? _ranges.Length;
+
+        /// <summary>Number distinct case-insensitive terms. Never discard terms past a machine word.</summary>
+        public QueryTerms(ReadOnlySpan<char> query, Span<Range> buffer)
+        {
+            _query = query;
+            var count = 0;
+            foreach (var range in query.SplitAny(Separators))
+            {
+                var token = query[range];
+                if (token.IsEmpty) continue;
+                if (_index is null)
+                {
+                    if (Find(query, buffer[..count], token) >= 0) continue;
+                    if (count < buffer.Length)
+                    {
+                        buffer[count++] = range;
+                        continue;
+                    }
+                    _index = new(StringComparer.OrdinalIgnoreCase);
+                    for (var i = 0; i < count; i++) _index.Add(query[buffer[i]].ToString(), i);
+                }
+                _index.TryAdd(token.ToString(), _index.Count);
+            }
+            _ranges = buffer[..count];
+        }
+
+        /// <summary>Set one bit per distinct matched term without retaining candidate strings or slices.</summary>
+        public int MatchCount(ReadOnlySpan<char> content, Span<ulong> bits)
+        {
+            var found = 0;
+            var lookup = _index?.GetAlternateLookup<ReadOnlySpan<char>>();
+            foreach (var range in content.SplitAny(Separators))
+            {
+                var token = content[range].Trim();
+                int index;
+                if (lookup is { } dictionary)
+                {
+                    if (!dictionary.TryGetValue(token, out index)) continue;
+                }
+                else
+                {
+                    index = Find(_query, _ranges, token);
+                    if (index < 0) continue;
+                }
+                ref var word = ref bits[index / 64];
+                var mask = 1UL << (index % 64);
+                if ((word & mask) != 0) continue;
+                word |= mask;
+                if (++found == Count) break;
+            }
+            return found;
+        }
+
+        /// <summary>Scan a small bounded set of slices directly, avoiding hashing on short queries.</summary>
+        private static int Find(ReadOnlySpan<char> query, ReadOnlySpan<Range> ranges, ReadOnlySpan<char> token)
+        {
+            for (var i = 0; i < ranges.Length; i++)
+                if (token.Equals(query[ranges[i]], StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
+        }
+    }
+
+    /// <summary>Promote the first candidate with the largest additional coverage. Preserve all remaining ties.</summary>
+    private static bool PromoteComplement(Span<Match> matches, ReadOnlySpan<ulong> bits, int width)
+    {
+        var first = matches[0].Index * width;
         var best = 1;
         var largestGain = 0;
-        for (var i = 1; i < matches.Count; i++)
+        for (var i = 1; i < matches.Length; i++)
         {
+            var offset = matches[i].Index * width;
             var gain = 0;
-            foreach (var term in matches[i].Terms)
-                if (!covered.Contains(term)) gain++;
+            for (var w = 0; w < width; w++)
+                gain += BitOperations.PopCount(bits[offset + w] & ~bits[first + w]);
             if (gain <= largestGain) continue;
             largestGain = gain;
             best = i;
         }
         if (best == 1) return largestGain > 0;
         var complement = matches[best];
-        matches.RemoveAt(best);
-        matches.Insert(1, complement);
+        matches[1..best].CopyTo(matches[2..]);
+        matches[1] = complement;
         return true;
     }
 }

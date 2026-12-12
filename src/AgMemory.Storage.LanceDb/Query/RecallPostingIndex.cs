@@ -11,6 +11,8 @@ internal sealed partial class RecallPostingIndex : IDisposable
     private const string TokenizerVersion = "whole-token-v1";
     private readonly SqliteConnection _connection;
     private SqliteTransaction? _build;
+    private SqliteCommand? _document;
+    private SqliteCommand? _posting;
     private int _rows;
     private readonly string _scopeHash;
 
@@ -43,6 +45,8 @@ internal sealed partial class RecallPostingIndex : IDisposable
                 CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY,type TEXT NOT NULL,content TEXT NOT NULL,importance REAL NOT NULL,
                   confidence REAL NOT NULL,updated TEXT NOT NULL,dedup TEXT NOT NULL,status TEXT NOT NULL,expires TEXT,length INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS eligible ON documents(status,expires,type);
+                -- Keep eligibility joins off the large document content pages.
+                CREATE INDEX IF NOT EXISTS posting_eligibility ON documents(id,status,expires,type,length);
                 CREATE TABLE IF NOT EXISTS postings(term TEXT NOT NULL,id TEXT NOT NULL,frequency INTEGER NOT NULL,ordinal INTEGER NOT NULL,PRIMARY KEY(term,id)) WITHOUT ROWID;
                 """);
         }
@@ -58,6 +62,11 @@ internal sealed partial class RecallPostingIndex : IDisposable
         reader.Close();
         _build = _connection.BeginTransaction();
         Execute("DELETE FROM generation; DELETE FROM postings; DELETE FROM documents;");
+        // Commands live only for this generation and share its rollback boundary.
+        _document = PrepareInsert("INSERT INTO documents VALUES($id,$type,$content,$importance,$confidence,$updated,$dedup,$status,$expires,$length)",
+            "$id", "$type", "$content", "$importance", "$confidence", "$updated", "$dedup", "$status", "$expires", "$length");
+        _posting = PrepareInsert("INSERT INTO postings VALUES($term,$id,$frequency,$ordinal)",
+            "$term", "$id", "$frequency", "$ordinal");
         _rows = 0;
         return true;
     }
@@ -83,16 +92,22 @@ internal sealed partial class RecallPostingIndex : IDisposable
             var term = token.ToString().ToUpperInvariant();
             frequencies[term] = frequencies.GetValueOrDefault(term) + 1;
         }
-        using (var document = Command("INSERT INTO documents VALUES($id,$type,$content,$importance,$confidence,$updated,$dedup,$status,$expires,$length)"))
-        {
-            Bind(document, "$id", id); Bind(document, "$type", type); Bind(document, "$content", content);
-            Bind(document, "$importance", importance); Bind(document, "$confidence", confidence); Bind(document, "$updated", updated);
-            Bind(document, "$dedup", dedup); Bind(document, "$status", status); Bind(document, "$expires", expires); Bind(document, "$length", length);
-            document.ExecuteNonQuery();
-        }
-        using var posting = Command("INSERT INTO postings VALUES($term,$id,$frequency,$ordinal)");
-        Bind(posting, "$term", ""); Bind(posting, "$id", id); Bind(posting, "$frequency", 0);
-        Bind(posting, "$ordinal", 0);
+        var document = _document ?? throw new InvalidOperationException("Rebuild has not started.");
+        var fields = document.Parameters;
+        fields["$id"].Value = id;
+        fields["$type"].Value = type;
+        fields["$content"].Value = content;
+        fields["$importance"].Value = importance;
+        fields["$confidence"].Value = confidence;
+        fields["$updated"].Value = updated;
+        fields["$dedup"].Value = dedup;
+        fields["$status"].Value = status;
+        fields["$expires"].Value = (object?)expires ?? DBNull.Value;
+        fields["$length"].Value = length;
+        document.ExecuteNonQuery();
+
+        var posting = _posting!;
+        posting.Parameters["$id"].Value = id;
         var ordinal = 0;
         foreach (var (term, frequency) in frequencies)
         {
@@ -103,12 +118,40 @@ internal sealed partial class RecallPostingIndex : IDisposable
         }
     }
 
+    /// <summary>Compile an insert once per rebuild. Add binds every field before executing the statement.</summary>
+    private SqliteCommand PrepareInsert(string sql, params string[] names)
+    {
+        var command = Command(sql);
+        try
+        {
+            foreach (var name in names) Bind(command, name, null);
+            command.Prepare();
+            return command;
+        }
+        catch
+        {
+            command.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Release prepared statements before completing or rolling back their transaction.</summary>
+    private void CloseInserts()
+    {
+        _document?.Dispose();
+        _posting?.Dispose();
+        _document = null;
+        _posting = null;
+    }
+
+    /// <summary>Publish only a complete generation, atomically with its documents and postings.</summary>
     public void CompleteRebuild(string version)
     {
         using var command = Command("INSERT INTO generation VALUES($version,$tokenizer,$scope)");
         Bind(command, "$version", version); Bind(command, "$tokenizer", TokenizerVersion);
         Bind(command, "$scope", _scopeHash);
         command.ExecuteNonQuery();
+        CloseInserts();
         _build!.Commit(); _build.Dispose(); _build = null;
     }
 
@@ -122,5 +165,5 @@ internal sealed partial class RecallPostingIndex : IDisposable
 
     private void Execute(string sql) { using var command = Command(sql); command.ExecuteNonQuery(); }
     private static void Bind(SqliteCommand command, string name, object? value) => command.Parameters.AddWithValue(name, value ?? DBNull.Value);
-    public void Dispose() { _build?.Dispose(); _connection.Dispose(); }
+    public void Dispose() { CloseInserts(); _build?.Dispose(); _connection.Dispose(); }
 }
