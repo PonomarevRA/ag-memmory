@@ -164,7 +164,9 @@ public sealed class TaskWorkingTests : IDisposable
         var capacity = (await runtime.KnowledgeCapabilitiesAsync(includeUsage: true)).Data!.TaskWorkingCapacity!;
         Assert.Equal(128, capacity.Active);
         Assert.Equal(128, capacity.Retained);
-        Assert.Equal(1024, capacity.MaximumRetained);
+        Assert.Equal(KnowledgeJournalStore.TaskRegistryLimit, capacity.MaximumRetained);
+        Assert.Equal("wait_for_task_expiry", rejected.Error.Action);
+        Assert.Equal(new CapacityFailure("active_tasks", "task_namespace", 128, 128), rejected.Error.Capacity);
     }
 
     /// <summary>Uses equivalent inputs for the shared and task-specific MCP write paths.</summary>

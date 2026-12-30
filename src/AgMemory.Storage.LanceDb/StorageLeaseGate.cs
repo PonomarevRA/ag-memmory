@@ -57,19 +57,17 @@ internal sealed class StorageLeaseGate(string storagePath, string leaseFileName 
         }
     }
 
-    /// <summary>Attempts ownership without waiting; used only to avoid holding the primary lease behind a scope's existing builder.</summary>
+    /// <summary>Skip optional maintenance or a derived build when a cooperating operation owns the lease.</summary>
     public bool TryWait()
     {
-        var started = _timingGate is null ? 0 : Stopwatch.GetTimestamp();
+        var started = Stopwatch.GetTimestamp();
         if (!_local.Wait(0)) return false;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_leasePath)!);
             using (var admission = _admissionPath is null ? null : OpenLease(_admissionPath))
                 _lease = OpenLease(_leasePath);
-            _heldSince = Stopwatch.GetTimestamp();
-            if (_timingGate is not null) _currentWaitTicks = _heldSince - started;
-            Interlocked.Increment(ref _acquisitions);
+            RecordAdmission(started);
             return true;
         }
         catch (IOException error) when (_lease is null && IsLeaseContention(error))
@@ -101,18 +99,23 @@ internal sealed class StorageLeaseGate(string storagePath, string leaseFileName 
                 using var admission = await OpenLeaseAsync(_admissionPath, shortRetries: true, cancellationToken).ConfigureAwait(false);
                 _lease = await OpenLeaseAsync(_leasePath, shortRetries: true, cancellationToken).ConfigureAwait(false);
             }
-            _heldSince = Stopwatch.GetTimestamp();
-            var waited = _heldSince - started;
-            if (_timingGate is not null) _currentWaitTicks = waited;
-            Interlocked.Add(ref _waitTicks, waited);
-            Interlocked.Increment(ref _acquisitions);
-            WaitDuration.Record(waited * 1000d / Stopwatch.Frequency);
+            RecordAdmission(started);
         }
         catch
         {
             ReleaseFailedAcquisition();
             throw;
         }
+    }
+
+    /// <summary>Pair every successful acquisition with one wait sample, including nonblocking attempts.</summary>
+    private void RecordAdmission(long started)
+    {
+        _heldSince = Stopwatch.GetTimestamp();
+        _currentWaitTicks = _heldSince - started;
+        Interlocked.Add(ref _waitTicks, _currentWaitTicks);
+        Interlocked.Increment(ref _acquisitions);
+        WaitDuration.Record(_currentWaitTicks * 1000d / Stopwatch.Frequency);
     }
 
     /// <summary>Polls the kernel lease with cancellation. Short, staggered retries allow timely records handoff.</summary>

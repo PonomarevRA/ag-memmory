@@ -11,9 +11,7 @@ public static class KnowledgeProfileIdentity
     /// <summary>Derives the existing opaque profile reference; inputs must come from trusted server configuration.</summary>
     public static string Get(string storagePath, ActorId actor, MemoryScope scope)
     {
-        var key = LoadKey(storagePath);
-        var authority = JsonSerializer.Serialize(new { Actor = actor, Scope = scope, StoragePath = storagePath });
-        return Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(authority)))[..24];
+        return DeriveProfile(LoadKey(storagePath), storagePath, actor, scope, null);
     }
 
     /// <summary>Validates an opt-in local team label without silently falling back to actor isolation on malformed input.</summary>
@@ -28,9 +26,25 @@ public static class KnowledgeProfileIdentity
     public static string GetKnowledge(string storagePath, ActorId actor, MemoryScope scope, string? teamId)
     {
         ValidateTeamId(teamId);
-        if (teamId is null) return Get(storagePath, actor, scope);
-        var key = LoadKey(storagePath);
-        var authority = JsonSerializer.Serialize(new { Purpose = "knowledge-team-v1", Team = teamId, Scope = scope, StoragePath = storagePath });
+        return DeriveProfile(LoadKey(storagePath), storagePath, actor, scope, teamId);
+    }
+
+    /// <summary>Resolve a configured background owner without generating a key or opening an unused store.</summary>
+    public static string? GetExistingKnowledge(string storagePath, ActorId actor, MemoryScope scope, string? teamId)
+    {
+        ValidateTeamId(teamId);
+        var keyPath = Path.Combine(storagePath, ".agmemory-agent-key");
+        if (!File.Exists(keyPath)) return null;
+        if (new DirectoryInfo(storagePath).LinkTarget is not null) throw new IOException("Unsafe key directory.");
+        return DeriveProfile(ReadKey(keyPath), storagePath, actor, scope, teamId);
+    }
+
+    /// <summary>Use the original serialized authority for both foreground and background operations.</summary>
+    private static string DeriveProfile(byte[] key, string storagePath, ActorId actor, MemoryScope scope, string? teamId)
+    {
+        var authority = teamId is null
+            ? JsonSerializer.Serialize(new { Actor = actor, Scope = scope, StoragePath = storagePath })
+            : JsonSerializer.Serialize(new { Purpose = "knowledge-team-v1", Team = teamId, Scope = scope, StoragePath = storagePath });
         return Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(authority)))[..24];
     }
 
@@ -72,6 +86,12 @@ public static class KnowledgeProfileIdentity
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
+        return ReadKey(keyPath);
+    }
+
+    /// <summary>Validate the key file on each use, including after a store replacement.</summary>
+    private static byte[] ReadKey(string keyPath)
+    {
         if (new FileInfo(keyPath).LinkTarget is not null) throw new IOException("Unsafe key file.");
         if (!OperatingSystem.IsWindows())
         {

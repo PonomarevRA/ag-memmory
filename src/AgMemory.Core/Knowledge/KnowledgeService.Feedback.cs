@@ -24,7 +24,10 @@ public sealed partial class KnowledgeService
                 state.Warm[sourceId] = new(sourceId, revision, now.AddDays(7));
             }
             return new("presented", receipt, revision);
-        }, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, sourceId: sourceId).ConfigureAwait(false);
+        if (store is IIndexedKnowledgeStore { SupportsIndexedWrites: true } indexed)
+            return await indexed.ReadPresentationAsync(profileKey, result.Key, cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidDataException("A committed presentation is missing.");
         var committed = await GetAsync(cancellationToken).ConfigureAwait(false);
         return committed.Presentations[result.Key];
     }
@@ -51,7 +54,7 @@ public sealed partial class KnowledgeService
             var vote = new KnowledgeFeedback(receipt, presented.TaskKey, kind, expectedRevision + 1, now);
             state.Feedback[voteKey] = vote;
             return new("updated", voteKey, vote.Revision);
-        }, cancellationToken);
+        }, cancellationToken, presentation: receipt);
     }
 
     /// <summary>Computes independent self-reported utility without changing canonical importance, confidence or verification.</summary>
@@ -106,14 +109,35 @@ public sealed partial class KnowledgeService
     public static IReadOnlyList<KnowledgeReviewItem> Review(KnowledgeState state)
     {
         var results = new List<KnowledgeReviewItem>();
+        var signals = new Dictionary<string, ReviewSignal>(StringComparer.Ordinal);
+        foreach (var vote in state.Feedback.Values)
+        {
+            if (!state.Presentations.TryGetValue(vote.Receipt, out var shown) ||
+                !state.Metadata.TryGetValue(shown.SourceId, out var current) || current.SourceRevision != shown.SourceRevision)
+                continue;
+            if (!signals.TryGetValue(shown.SourceId, out var signal))
+                signals.Add(shown.SourceId, signal = new ReviewSignal());
+            signal.Tasks.Add(vote.TaskKey);
+            if (vote.Kind == KnowledgeFeedbackKind.Helpful) signal.NetHarm--;
+            if (vote.Kind == KnowledgeFeedbackKind.Harmful) signal.NetHarm++;
+            if (vote.Kind is KnowledgeFeedbackKind.Incorrect or KnowledgeFeedbackKind.Outdated) signal.ContentIssue = true;
+        }
         foreach (var metadata in state.Metadata.Values)
         {
-            var utility = GetUtility(state, metadata.SourceId, metadata.SourceRevision);
-            if (utility.Incorrect > 0 || utility.Outdated > 0)
+            if (!signals.TryGetValue(metadata.SourceId, out var signal)) continue;
+            if (signal.ContentIssue)
                 results.Add(new(metadata.SourceId, metadata.SourceRevision, "reported_content_issue", metadata.WarmExcluded));
-            else if (utility.DistinctTasks >= 5 && utility.Harmful > utility.Helpful)
+            else if (signal.Tasks.Count >= 5 && signal.NetHarm > 0)
                 results.Add(new(metadata.SourceId, metadata.SourceRevision, "negative_agent_feedback_review_only", metadata.WarmExcluded));
         }
         return results;
+    }
+
+    /// <summary>Accumulate current-revision votes once, keeping the order of the original metadata enumeration.</summary>
+    private sealed class ReviewSignal
+    {
+        public HashSet<string> Tasks { get; } = new(StringComparer.Ordinal);
+        public int NetHarm { get; set; }
+        public bool ContentIssue { get; set; }
     }
 }

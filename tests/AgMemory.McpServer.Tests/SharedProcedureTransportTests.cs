@@ -48,7 +48,7 @@ public sealed class SharedProcedureTransportTests
                 property.Name is "procedureRef" or "expectedRevision" or "runbookRef" or "tenantId" or "projectId");
             var capabilities = Data(await CallAsync(a, "knowledge_capabilities", [], token));
             Assert.Contains(capabilities.GetProperty("Operations").EnumerateArray(), operation => operation.GetString() == publish.Name);
-            Assert.Equal("journal_v2", capabilities.GetProperty("KnowledgeStorage").GetString());
+            Assert.Equal("journal_v3", capabilities.GetProperty("KnowledgeStorage").GetString());
 
             var publication = Procedure("Kafka lag triage");
             var created = Data(await CallAsync(a, publish.Name, publication, token));

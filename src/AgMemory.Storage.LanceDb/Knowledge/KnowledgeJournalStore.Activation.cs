@@ -10,14 +10,17 @@ public sealed partial class KnowledgeJournalStore
 
     /// <summary>Commits the first state and receipt together before allocating a compatibility fence.</summary>
     private async Task CommitFirstMutationAsync(string profile, string path, KnowledgeState replacement, string stateJson,
-        KnowledgeRequestReceipt receipt, CancellationToken token)
+        KnowledgeRequestReceipt receipt, CancellationToken token, bool indexed = false)
     {
         Prepare(requireExisting: false);
         using var connection = Open(initialize: true);
-        _legacy.CheckMigrationTarget(path, hasDocument: false, token, CountUnfencedActivations(connection, token));
+        if (_taskWorking)
+            await PrepareTaskRegistryAsync(connection, profile, path, token).ConfigureAwait(false);
+        else
+            _legacy.CheckMigrationTarget(path, hasDocument: false, token, CountUnfencedActivations(connection, token));
         using (var transaction = connection.BeginTransaction())
         {
-            EnsureReceiptCapacity(connection, transaction);
+            EnsureReceiptCapacity(connection, transaction, 1);
             if (_taskWorking)
                 await EnsureTaskAdmissionAsync(path, new KnowledgeState(), replacement, connection, transaction, token).ConfigureAwait(false);
             // An interrupted explicit migration may have staged an empty state without a fence.
@@ -27,20 +30,16 @@ public sealed partial class KnowledgeJournalStore
                 """, profile, transaction: transaction);
             Execute(connection, "INSERT INTO states(profile,version,origin,json) VALUES($p,1,$v,$j)",
                 profile, PendingActivation, stateJson, transaction: transaction);
+            // The compatibility fence may be interrupted. All indexes must already describe the committed write.
+            if (_taskWorking) IndexTaskState(connection, transaction, profile, replacement);
+            else if (indexed) WriteDelta(connection, transaction, profile, replacement, receipt);
+            else ReplaceCollections(connection, transaction, profile, replacement, token);
             InsertReceipt(connection, profile, receipt, transaction);
             CommitMutation(transaction, token);
         }
 
         // Cancellation before commit leaves no profile. After commit, a retry must see the stored receipt.
         CompleteActivation(connection, profile, path, schema: 0);
-    }
-
-    /// <summary>Checks the durable namespace quota before writing the next receipt.</summary>
-    private void EnsureReceiptCapacity(SqliteConnection connection, SqliteTransaction transaction)
-    {
-        using var capacity = Command(connection, "SELECT count(*) FROM receipts", transaction: transaction);
-        if (Convert.ToInt64(capacity.ExecuteScalar()) >= MaximumRequests)
-            throw new InvalidOperationException("knowledge_capacity_exceeded");
     }
 
     /// <summary>Commits the write at the cancellation boundary and exposes the post-commit checkpoint for fault tests.</summary>
@@ -53,13 +52,9 @@ public sealed partial class KnowledgeJournalStore
     }
 
     /// <summary>Checks whether a committed first write still needs its fence to be published or confirmed.</summary>
-    private static bool HasPendingActivation(SqliteConnection connection, string? profile = null,
-        SqliteTransaction? transaction = null)
+    private static bool HasPendingActivation(SqliteConnection connection, string profile)
     {
-        var sql = profile is null
-            ? "SELECT 1 FROM states WHERE origin=$v LIMIT 1"
-            : "SELECT 1 FROM states WHERE profile=$p AND origin=$v";
-        using var command = Command(connection, sql, profile, PendingActivation, transaction: transaction);
+        using var command = Command(connection, "SELECT 1 FROM states WHERE profile=$p AND origin=$v", profile, PendingActivation);
         return command.ExecuteScalar() is not null;
     }
 

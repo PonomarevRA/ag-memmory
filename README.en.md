@@ -12,6 +12,8 @@ Current stable version is **1.8.3**. [Changes and upgrade notes](docs/releases/1
 
 Agents can save and reuse MCP call sequences with bindings to task inputs and earlier results. [MCP chains](docs/memory/mcp-chains.md).
 
+**Before running `main` against an existing store**, create and verify a [backup](docs/memory/backup-policy.md). Stop the old Web and MCP processes and update them together. First access can migrate the SQLite journal to schema v3. Older versions cannot write to the upgraded journal. See [upgrade and recovery](docs/knowledge-retrieval-and-lifecycle.md#upgrade-and-recovery).
+
 ## Quick start
 
 Check [GitHub Releases](https://github.com/PonomarevRA/ag-memmory/releases) for an installer matching your OS and CPU. If no installer is listed, run from source. You need Git, the .NET 10 SDK selected by [global.json](global.json), Node.js 22.12+ or 24 LTS, and npm. The first build downloads NuGet and npm dependencies.

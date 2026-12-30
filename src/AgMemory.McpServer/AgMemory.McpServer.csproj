@@ -9,6 +9,7 @@
     <IncludeSourceRevisionInInformationalVersion>true</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Hosting/KnowledgeMaintenanceWorker.cs" Link="Hosting/KnowledgeMaintenanceWorker.cs" />
     <ProjectReference Include="../AgMemory.AgentSetup/AgMemory.AgentSetup.csproj" />
     <PackageReference Include="Apache.Arrow" />
     <PackageReference Include="LanceDB" />

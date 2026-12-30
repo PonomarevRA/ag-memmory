@@ -1,3 +1,4 @@
+using AgMemory.Hosting;
 using AgMemory.Web.Features.Desktop;
 using AgMemory.Web.Features.AgentSetup;
 using AgMemory.Web.Features.TechnicalLogs;
@@ -45,6 +46,8 @@ builder.Services.Configure<MemoryExperienceOptions>(builder.Configuration.GetSec
 var memoryGraphOptions = builder.Configuration.GetSection(MemoryGraphHostOptions.SectionName).Get<MemoryGraphHostOptions>() ?? new();
 var memoryReaderOptions = builder.Configuration.GetSection(MemoryReaderHostOptions.SectionName).Get<MemoryReaderHostOptions>() ?? new();
 builder.Services.AddSingleton(new LocalKnowledgeFeature(memoryGraphOptions, applicationDataDirectory));
+if (memoryGraphOptions.TryCreate(applicationDataDirectory) is { } knowledge)
+    builder.Services.AddKnowledgeMaintenance(knowledge.StoragePath, knowledge.Actor, knowledge.Scope, knowledge.KnowledgeTeamId);
 builder.Services.AddSingleton<LocalMemoryGraphFeature>(services => new(memoryGraphOptions, applicationDataDirectory,
     services.GetRequiredService<IDataProtectionProvider>()));
 builder.Services.AddSingleton(services => new ChatMemorySourceLinks(memoryReaderOptions, applicationDataDirectory,

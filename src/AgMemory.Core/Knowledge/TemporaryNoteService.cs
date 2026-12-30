@@ -28,8 +28,11 @@ public sealed class TemporaryNoteService(IKnowledgeAnnotationStore store, string
                 if (existing.Fingerprint != fingerprint) throw new InvalidOperationException("request_conflict");
                 return Summarize(existing);
             }
-            if (notes.Count >= MaximumEntries || notes.Values.Count(note => note.Author is not null) >= MaximumActiveNotes)
-                throw new InvalidOperationException("knowledge_capacity_exceeded");
+            if (notes.Count >= MaximumEntries)
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.NoteHistory, notes.Count, MaximumEntries);
+            var active = notes.Values.Count(note => note.Author is not null);
+            if (active >= MaximumActiveNotes)
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.ActiveNotes, active, MaximumActiveNotes);
             var note = new TemporaryNote(Guid.NewGuid().ToString("N"), fingerprint, title, content,
                 author, now, now + Lifetime, []);
             notes.Add(key, note);
@@ -93,12 +96,14 @@ public sealed class TemporaryNoteService(IKnowledgeAnnotationStore store, string
         var index = Array.FindIndex(previous, delivery => delivery.Recipient == recipient);
         if (index < 0)
         {
-            if (previous.Length >= MaximumRecipients) throw new InvalidOperationException("knowledge_capacity_exceeded");
+            if (previous.Length >= MaximumRecipients)
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.NoteRecipients, previous.Length, MaximumRecipients);
             return [.. previous, new(recipient, now, now, 1)];
         }
         var updated = previous.ToArray();
         var delivery = updated[index];
-        if (delivery.Count == int.MaxValue) throw new InvalidOperationException("knowledge_capacity_exceeded");
+        if (delivery.Count == int.MaxValue)
+            throw KnowledgeQuotaException.Rejected(KnowledgeResource.NoteDeliveries, delivery.Count, int.MaxValue);
         updated[index] = delivery with
         {
             LastIssuedAtUtc = now > delivery.LastIssuedAtUtc ? now : delivery.LastIssuedAtUtc,

@@ -22,7 +22,7 @@ public sealed partial class KnowledgeService
             state.Metadata[metadata.SourceId] = metadata with { MetadataRevision = expectedMetadataRevision + 1 };
             state.Warm.Remove(metadata.SourceId);
             return new("updated", metadata.SourceId, expectedMetadataRevision + 1);
-        }, cancellationToken);
+        }, cancellationToken, sourceId: metadata.SourceId);
     }
 
     /// <summary>Excludes or restores derived warm residency without deleting canonical knowledge or modifying confidence.</summary>
@@ -34,7 +34,7 @@ public sealed partial class KnowledgeService
             state.Metadata[sourceId] = metadata with { WarmExcluded = excluded, MetadataRevision = metadata.MetadataRevision + 1 };
             if (excluded) state.Warm.Remove(sourceId);
             return new("updated", sourceId, metadata.MetadataRevision + 1);
-        }, cancellationToken);
+        }, cancellationToken, sourceId: sourceId);
 
     /// <summary>Publishes one shared-authority L2 working set. It does not confer private participant identity.</summary>
     public Task<KnowledgeMutationResult> SetWorkingSetAsync(KnowledgeWorkingSet working, long expectedRevision,

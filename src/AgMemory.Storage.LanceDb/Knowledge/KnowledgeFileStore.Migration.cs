@@ -33,15 +33,9 @@ public sealed partial class KnowledgeFileStore
     internal void CheckMigrationTarget(string path, bool hasDocument, CancellationToken token, int reserved)
     {
         ValidatePaths(path);
-        if (hasDocument) return;
-        if (!_taskWorking)
-        {
-            EnsureProfileCapacity(path, reserved);
-            return;
-        }
-
-        if (ListTaskDocuments(token).Count + reserved >= _options.MaximumRetainedTaskProfiles)
-            throw new InvalidOperationException("knowledge_capacity_exceeded");
+        token.ThrowIfCancellationRequested();
+        // Named tasks reserve registry space inside the transaction that inserts their revision.
+        if (!hasDocument && !_taskWorking) EnsureProfileCapacity(path, reserved);
     }
 
     /// <summary>Preserves the exact legacy bytes before atomically publishing a schema fence that old writers reject.</summary>

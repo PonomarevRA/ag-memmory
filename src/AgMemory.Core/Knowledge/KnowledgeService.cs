@@ -17,11 +17,22 @@ public sealed partial class KnowledgeService(IKnowledgeStore store, string profi
 
     /// <summary>Applies a retry-safe mutation. Request replay precedes optimistic revision checks; conflicting reuse never mutates state.</summary>
     private async Task<KnowledgeMutationResult> MutateAsync(string operation, string requestKey, object payload,
-        Func<KnowledgeState, DateTimeOffset, KnowledgeMutationResult> change, CancellationToken cancellationToken)
+        Func<KnowledgeState, DateTimeOffset, KnowledgeMutationResult> change, CancellationToken cancellationToken,
+        string? sourceId = null, string? presentation = null)
     {
         Text(requestKey, 160);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { operation, payload }, Json);
         var fingerprint = Convert.ToHexString(SHA256.HashData(bytes));
+        if (store is IIndexedKnowledgeStore { SupportsIndexedWrites: true } indexed)
+        {
+            return await indexed.ApplyIndexedAsync(profileKey, operation, requestKey, fingerprint, sourceId,
+                presentation, _utcNow, (partial, now) =>
+                {
+                    var result = change(partial, now);
+                    CheckBounds(partial, indexed: true);
+                    return result;
+                }, cancellationToken).ConfigureAwait(false);
+        }
         var ledger = store as IKnowledgeReplayStore;
         for (var attempt = 0; attempt < 8; attempt++)
         {
@@ -35,7 +46,7 @@ public sealed partial class KnowledgeService(IKnowledgeStore store, string profi
                 return new("replayed", replay.ResultKey, replay.ResultRevision);
             }
             if (ledger is null && existing.Requests.Count >= MaximumRequests)
-                throw new InvalidOperationException("knowledge_capacity_exceeded");
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.ProfileRequests, existing.Requests.Count, MaximumRequests);
             // A store can opt into mutating its detached snapshot. Clone snapshots from other adapters.
             var next = existing;
             if (ledger?.ReadsDetachedState != true)
@@ -51,12 +62,25 @@ public sealed partial class KnowledgeService(IKnowledgeStore store, string profi
     }
 
     /// <summary>Rejects unbounded documents rather than silently discarding receipts and accepting old retries as new events.</summary>
-    private static void CheckBounds(KnowledgeState state)
+    private static void CheckBounds(KnowledgeState state, bool indexed = false)
     {
-        if (state.Metadata.Count > MaximumEntries || state.Procedures.Count > MaximumEntries || state.ProcedureHistory.Count > MaximumHistoryEntries ||
-            state.Occurrences.Count > MaximumEntries || state.Applications.Count > MaximumEntries || state.Presentations.Count > MaximumHistoryEntries ||
-            state.Feedback.Count > MaximumHistoryEntries || state.Warm.Count > MaximumWarmEntries)
-            throw new InvalidOperationException("knowledge_capacity_exceeded");
+        if (!indexed)
+        {
+            Check(KnowledgeResource.Metadata, state.Metadata.Count, MaximumEntries);
+            Check(KnowledgeResource.Presentations, state.Presentations.Count, MaximumHistoryEntries);
+            Check(KnowledgeResource.Feedback, state.Feedback.Count, MaximumHistoryEntries);
+        }
+        Check(KnowledgeResource.Procedures, state.Procedures.Count, MaximumEntries);
+        Check(KnowledgeResource.ProcedureHistory, state.ProcedureHistory.Count, MaximumHistoryEntries);
+        Check(KnowledgeResource.Occurrences, state.Occurrences.Count, MaximumEntries);
+        Check(KnowledgeResource.Applications, state.Applications.Count, MaximumEntries);
+        Check(KnowledgeResource.Warm, state.Warm.Count, MaximumWarmEntries);
+
+        // One mutation inserts at most one entry in each collection. Updates leave its count unchanged.
+        static void Check(KnowledgeResource resource, int proposed, int maximum)
+        {
+            if (proposed > maximum) throw KnowledgeQuotaException.Rejected(resource, proposed - 1, maximum);
+        }
     }
 
     /// <summary>Validates bounded nonempty text at the domain boundary; transport redaction remains the adapter's responsibility.</summary>

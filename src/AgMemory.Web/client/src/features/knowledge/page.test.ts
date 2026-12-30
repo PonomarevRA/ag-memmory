@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { safeResponse, unavailable } from './api.js';
-import { mountKnowledgePage, renderKnowledge } from './page.js';
+import { knowledgePage, mountKnowledgePage, renderKnowledge } from './page.js';
 import { matchRoute } from '../../app/routes.js';
 
 describe('knowledge catalogue', () => {
@@ -77,4 +77,76 @@ it('unavailable knowledge offers a read-only retry preserving the class and a re
   expect(document.querySelector('a[href="/memory-status"]')).not.toBeNull();
   expect(document.body.textContent).not.toContain('Нет доступных текущих записей');
   expect(document.querySelector('form')).toBeNull();
+});
+
+it('keeps final-page navigation visible and renders only allowlisted usage fields', () => {
+  const state = safeResponse({ ...unavailable(), status: 'available', offset: 50, limit: 50,
+    usage: { storedMetadata: 52, currentMetadata: 51, pendingClassifications: 1, requestKey: 'secret-id',
+      lastClassificationUtc: '<img src=x>', namespaceRequests: 130, maximumRequests: 1000, estimatedDaysToRequestLimit: 8 },
+    taskWorkingCapacity: { active: 3, maximumActive: 128, retained: 1500, maximumRetained: 1000000 },
+    sources: [{ class: 'L13', preview: 'last', sourceRevision: 2, windows: [{ days: 0, presented: 18 }] }],
+  });
+  document.body.innerHTML = renderKnowledge(state, 'L11');
+  const dispose = mountKnowledgePage(document.body);
+  expect(document.querySelector<HTMLAnchorElement>('[data-knowledge-page="1"]')?.getAttribute('href')).toBe('/knowledge?class=L11');
+  expect(document.querySelector('[data-knowledge-page="3"]')).toBeNull();
+  expect(document.body.textContent).toContain('Страница 2 из 2');
+  expect(document.body.textContent).toContain('Меток сохранено 52, актуальны 51');
+  expect(document.body.textContent).toContain('около 8 дн.');
+  expect(document.body.textContent).toContain('активны 3 из 128');
+  expect(document.body.textContent).toContain('За всё время · показано 18');
+  expect(JSON.stringify(state)).not.toContain('secret-id');
+  expect(document.querySelector('img')).toBeNull();
+  dispose?.();
+});
+
+it('preserves the requested page and class on retry and offers direct navigation to the end', () => {
+  document.body.innerHTML = renderKnowledge({ ...unavailable(), offset: 100 }, 'L13');
+  expect(document.querySelector('a.ui-button')?.getAttribute('href')).toBe('/knowledge?class=L13&page=3');
+  document.body.innerHTML = renderKnowledge(safeResponse({ ...unavailable(), status: 'available', hasMore: true,
+    usage: { storedMetadata: 205, currentMetadata: 201 } }), 'L13');
+  expect(document.querySelector('[data-knowledge-page="2"]')?.getAttribute('href')).toBe('/knowledge?class=L13&page=2');
+  expect(document.querySelector('[data-knowledge-page="5"]')?.getAttribute('href')).toBe('/knowledge?class=L13&page=5');
+});
+
+it('shows an exhausted quota even when there was no recent traffic and validates profile dates', () => {
+  const state = safeResponse({ ...unavailable(), status: 'available',
+    usage: { maximumRequests: 8, namespaceRequests: 8, requestsLast7Days: 0, estimatedDaysToRequestLimit: null,
+      lastMutationUtc: '2026-03-01T10:30:00Z', lastClassificationUtc: '2026-02-02T09:20:00Z', lastDeferredUtc: '<img src=x>' },
+    taskWorkingCapacity: { active: 128, maximumActive: 128, retained: 1000, maximumRetained: 1000 },
+  });
+  document.body.innerHTML = renderKnowledge(state);
+  expect(document.body.textContent).toContain('Лимит квитанций исчерпан');
+  expect(document.body.textContent).not.toContain('Недостаточно данных');
+  expect(document.body.textContent).toContain('Все активные места L2 заняты');
+  expect(document.body.textContent).toContain('Реестр ревизий L2 заполнен');
+  expect(document.body.textContent).toContain(new Date('2026-03-01T10:30:00Z').toLocaleString('ru'));
+  expect(document.body.textContent).toContain(new Date('2026-02-02T09:20:00Z').toLocaleString('ru'));
+  expect(state.usage?.lastDeferredUtc).toBeNull();
+  const idle = safeResponse({ ...state, usage: { maximumRequests: 8, namespaceRequests: 4, estimatedDaysToRequestLimit: -1 } });
+  expect(renderKnowledge(idle)).toContain('Недостаточно данных');
+});
+
+it.each([1, 2])('replaces an obsolete page link with the effective page %i while preserving class and history', async current => {
+  const previous = { url: location.href, state: history.state };
+  const request = vi.fn(async () => Response.json({ ...unavailable(), status: 'available', offset: (current - 1) * 50,
+    usage: { currentMetadata: current * 50 }, sources: [{ class: 'L13', preview: 'remaining', windows: [] }] }));
+  vi.stubGlobal('fetch', request);
+  try {
+    history.replaceState({ marker: 'kept' }, '', '/knowledge?class=L13&page=3');
+    document.body.innerHTML = await knowledgePage();
+    expect(request).toHaveBeenCalledWith('/api/knowledge?page=3', expect.objectContaining({ cache: 'no-store' }));
+    expect(location.search).toContain('page=3');
+    const dispose = mountKnowledgePage(document.body);
+    expect(location.search).toBe(current === 1 ? '?class=L13' : '?class=L13&page=2');
+    expect(history.state).toEqual({ marker: 'kept' });
+    expect(document.querySelector('[data-knowledge-recovered]')?.textContent).toContain(`Открыта страница ${current}`);
+    expect(document.body.textContent).not.toContain('Страница 3 из');
+    expect(document.querySelector('[data-knowledge-page="3"]')).toBeNull();
+    expect(document.querySelector('[data-knowledge-item="L13"]')?.hasAttribute('hidden')).toBe(false);
+    dispose?.();
+  } finally {
+    history.replaceState(previous.state, '', previous.url);
+    vi.unstubAllGlobals();
+  }
 });

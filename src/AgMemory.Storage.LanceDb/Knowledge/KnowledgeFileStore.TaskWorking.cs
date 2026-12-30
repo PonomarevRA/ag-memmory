@@ -14,14 +14,14 @@ public sealed partial class KnowledgeFileStore
         if (exists && !admitsActive) return;
         var files = ListTaskDocuments(cancellationToken);
         if (!exists && files.Count >= _options.MaximumRetainedTaskProfiles)
-            throw new InvalidOperationException("knowledge_capacity_exceeded");
+            throw KnowledgeQuotaException.Rejected(KnowledgeResource.RetainedTasks, files.Count, _options.MaximumRetainedTaskProfiles);
 
         // Below the active cap the number of files is sufficient to establish a free slot.
         var candidateCount = files.Count - (exists ? 1 : 0);
         if (!admitsActive || candidateCount < _options.MaximumProfiles) return;
         var active = await CountActiveTaskProfilesAsync(files, path, now, _options.MaximumProfiles,
             cancellationToken).ConfigureAwait(false);
-        if (active >= _options.MaximumProfiles) throw new InvalidOperationException("knowledge_capacity_exceeded");
+        if (active >= _options.MaximumProfiles) throw KnowledgeQuotaException.Rejected(KnowledgeResource.ActiveTasks, active, _options.MaximumProfiles);
     }
 
     /// <summary>Reports store-wide task slots and retained documents without revealing other tasks or their labels.</summary>
@@ -56,16 +56,41 @@ public sealed partial class KnowledgeFileStore
         return true;
     }
 
+    private const string TaskNamespaceFence = ".task-registry-v3.json";
+
+    /// <summary>
+    /// A non-profile JSON name makes legacy file writers fail closed on admission. Per-profile
+    /// schema fences still protect existing tasks. The new journal alone recognizes this marker.
+    /// </summary>
+    internal void ProtectTaskRegistry(bool requireExisting, CancellationToken token)
+    {
+        var path = Path.Combine(_directory, TaskNamespaceFence);
+        ValidatePaths(path);
+        using var marker = OpenDocument(path);
+        if (marker is not null)
+        {
+            if (marker.Length > 1024 || System.Text.Json.JsonSerializer.Deserialize<KnowledgeState>(marker)?.SchemaVersion != 3)
+                throw new InvalidDataException("Invalid task registry fence.");
+            return;
+        }
+
+        if (requireExisting) throw new InvalidDataException("Missing task registry fence.");
+        Publish(path, new() { SchemaVersion = 3 }, token);
+    }
+
     /// <summary>Enumerates only bounded task documents. Unexpected paths fail closed before they can affect admission.</summary>
-    internal List<string> ListTaskDocuments(CancellationToken cancellationToken)
+    internal List<string> ListTaskDocuments(CancellationToken cancellationToken, bool journal = false)
     {
         var files = new List<string>();
+        var limit = journal ? Math.Max(_options.MaximumRetainedTaskProfiles, KnowledgeJournalStore.TaskRegistryLimit)
+            : _options.MaximumRetainedTaskProfiles;
         foreach (var path in Directory.EnumerateFiles(_directory, "*.json"))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (files.Count >= _options.MaximumRetainedTaskProfiles)
-                throw new InvalidOperationException("knowledge_capacity_exceeded");
             RejectLink(path);
+            if (journal && Path.GetFileName(path) == TaskNamespaceFence) continue;
+            if (files.Count >= limit)
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.RetainedTasks, files.Count, limit);
             var name = Path.GetFileNameWithoutExtension(path);
             if (name.Length != 64 || !name.All(char.IsAsciiHexDigit))
                 throw new InvalidDataException("Unexpected task working document name.");
@@ -91,4 +116,8 @@ public sealed partial class KnowledgeFileStore
 }
 
 /// <summary>Counts active slots and all retained task documents in the configured store.</summary>
-public sealed record TaskWorkingCapacity(int Active, int Retained, int MaximumActive, int MaximumRetained);
+public sealed record TaskWorkingCapacity(int Active, int Retained, int MaximumActive, int MaximumRetained)
+{
+    /// <summary>Retained slots with no live working context, including empty migrated profiles.</summary>
+    public int Expired => Retained - Active;
+}

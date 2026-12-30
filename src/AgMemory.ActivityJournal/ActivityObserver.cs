@@ -101,7 +101,7 @@ public sealed class ActivityObserver(ActivityWriter writer, string partition, st
         "RecallAsync" => "memory_recall", "RememberAsync" => "memory_remember", "GetStatusAsync" => "memory_status",
         "AgentCapabilitiesAsync" => "memory_capabilities", "AgentContextAsync" => "memory_context", "AgentResolveAsync" => "memory_resolve",
         "AgentCorrectAsync" => "memory_correct", "AgentHandoffAsync" => "memory_handoff", "AgentDecisionAsync" => "memory_decision",
-        "KnowledgeCapabilitiesAsync" => "knowledge_capabilities", "KnowledgeMetadataAsync" => "memory_metadata", "KnowledgeProceduresAsync" => "memory_procedures",
+        "KnowledgeCapabilitiesAsync" => "knowledge_capabilities", "KnowledgeMetadataAsync" => "memory_metadata", "KnowledgeMetadataRetryAsync" => "memory_metadata_retry", "KnowledgeProceduresAsync" => "memory_procedures",
         "SharedProcedurePublishAsync" => "memory_shared_procedure_publish",
         "KnowledgeProcedureAsync" => "memory_procedure", "KnowledgeOccurrenceAsync" => "memory_occurrence", "KnowledgeApplicationAsync" => "memory_application",
         "KnowledgePresentAsync" => "memory_present", "KnowledgeFeedbackAsync" => "memory_feedback", "KnowledgeOccurrenceUpdateAsync" => "memory_occurrence_update",

@@ -11,6 +11,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Hosting/KnowledgeMaintenanceWorker.cs" Link="Hosting/KnowledgeMaintenanceWorker.cs" />
     <ProjectReference Include="../AgMemory.AgentSetup/AgMemory.AgentSetup.csproj" />
     <InternalsVisibleTo Include="AgMemory.Web.Tests" />
     <!-- Vite replaces hashed filenames during execution. Exclude evaluation-time dist items;

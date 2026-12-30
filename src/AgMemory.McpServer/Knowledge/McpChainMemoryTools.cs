@@ -54,7 +54,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
             preconditions, template, verification, null, requestKey, token).ConfigureAwait(false);
         var savedSteps = McpChainTemplate.Read(saved.Steps) ?? throw new AgentRequestException("reference_unavailable");
         return ToMcpChain(saved, savedSteps, library);
-    }, UsageAuditOperation.Remember);
+    }, UsageAuditOperation.Remember, shared: library == "shared");
 
     /// <summary>Filters malformed and ordinary procedures before applying the result limit.</summary>
     internal Task<AgentResponse<IReadOnlyList<McpChainView>>> FindMcpChainsAsync(string query, string environment,
@@ -65,7 +65,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         if (limit is < 1 or > 10) throw new AgentRequestException("invalid_argument");
 
         var owner = McpChainLibrary(library);
-        var state = await owner.Knowledge.GetAsync(token).ConfigureAwait(false);
+        var state = await owner.KnowledgeBaseAsync(token).ConfigureAwait(false);
         var templates = new Dictionary<string, McpChainStep[]>(StringComparer.Ordinal);
         var selected = KnowledgeService.FindProcedures(state, query, environment, limit, procedure =>
         {
@@ -78,7 +78,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         foreach (var procedure in selected)
             result.Add(ToMcpChain(owner.ToKnowledgeProcedure(procedure), templates[procedure.Key], library));
         return (IReadOnlyList<McpChainView>)result;
-    });
+    }, shared: library == "shared");
 
     /// <summary>Resolves a fixed library within the configured scope or tenant.</summary>
     private LocalAgMemoryMcpRuntime McpChainLibrary(string library) => library switch

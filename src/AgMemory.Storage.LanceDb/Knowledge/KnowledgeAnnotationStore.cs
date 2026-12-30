@@ -51,13 +51,16 @@ public sealed class KnowledgeAnnotationStore : IKnowledgeAnnotationStore
             var current = await ReadDocumentAsync(path, token).ConfigureAwait(false);
             if (current.Version != expectedVersion || current.Version != 0 &&
                 current.TemporaryNoteGeneration != next.TemporaryNoteGeneration) return false;
-            if (!File.Exists(path)) await EnsureProfileCapacityAsync(token).ConfigureAwait(false);
+            var committed = new FileInfo(path);
+            var committedBytes = committed.Exists ? committed.Length : 0;
+            if (!committed.Exists) await EnsureProfileCapacityAsync(token).ConfigureAwait(false);
             temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             using (var file = new FileStream(temporary, options))
             {
-                using var bounded = new KnowledgeBoundedWriteStream(file, MaximumBytes);
+                var kind = _directory == _leaseDirectory ? KnowledgeDocumentKind.Annotations : KnowledgeDocumentKind.TemporaryNotes;
+                using var bounded = new KnowledgeBoundedWriteStream(file, MaximumBytes, kind, committedBytes);
                 JsonSerializer.Serialize(bounded, next);
                 token.ThrowIfCancellationRequested(); file.Flush(true);
             }
@@ -90,7 +93,8 @@ public sealed class KnowledgeAnnotationStore : IKnowledgeAnnotationStore
                 if (Directory.EnumerateFiles(_directory, "*.json").Take(maximumProfiles).Count() < maximumProfiles) return;
             }
         }
-        throw new InvalidOperationException("knowledge_capacity_exceeded");
+        var resource = _directory == _leaseDirectory ? KnowledgeResource.AnnotationProfiles : KnowledgeResource.NoteProfiles;
+        throw KnowledgeQuotaException.Rejected(resource, maximumProfiles, maximumProfiles);
     }
 
     /// <summary>Validates authority identifiers and paths before any lease can create or follow a file.</summary>

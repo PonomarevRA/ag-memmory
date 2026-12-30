@@ -313,7 +313,15 @@ public sealed class KnowledgeJournalTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() =>
             new KnowledgeService(interrupted, Profile).SetWorkingSetAsync(WorkingSet("Journal"), 0, "journal"));
         var legacy = new KnowledgeService(KnowledgeFileStore.ForTaskWorking(_path), Profile);
-        await legacy.SetWorkingSetAsync(WorkingSet("Legacy"), 0, "legacy");
+        // The v3 namespace marker stops an old writer before it can publish a competing task.
+        await Assert.ThrowsAsync<InvalidDataException>(() => legacy.SetWorkingSetAsync(WorkingSet("Legacy"), 0, "legacy"));
+
+        // Restoring an old file externally must still leave both generations intact.
+        var restored = Path.Combine(_path, "restored");
+        var source = new KnowledgeService(KnowledgeFileStore.ForTaskWorking(restored), Profile);
+        await source.SetWorkingSetAsync(WorkingSet("Legacy"), 0, "legacy");
+        var file = Assert.Single(Directory.GetFiles(Path.Combine(restored, ".agmemory-working"), "*.json"));
+        File.Copy(file, Path.Combine(_path, ".agmemory-working", Path.GetFileName(file)));
 
         var reopened = new KnowledgeJournalStore(_path, taskWorking: true);
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => reopened.ReadAsync(Profile, default));

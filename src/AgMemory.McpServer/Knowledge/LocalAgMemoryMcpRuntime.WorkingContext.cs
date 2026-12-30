@@ -59,10 +59,8 @@ public sealed partial class LocalAgMemoryMcpRuntime
         var facets = ValidateTaskQueryFacets(query, queryFacets);
         if (taskKey is not null) KnowledgeProfileIdentity.ValidateTaskKey(taskKey);
         _activity?.Query(query);
-        var state = await Knowledge.GetAsync(cancellationToken).ConfigureAwait(false);
-        var workingState = taskKey is null ? state : await TaskKnowledge(taskKey).GetAsync(cancellationToken).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
-        var working = mode == "working" && workingState.WorkingSet?.ExpiresAtUtc > now ? workingState.WorkingSet : null;
+        KnowledgeState state;
         var residents = new List<MemoryRecord>();
         IReadOnlyList<MemoryLexicalRecallItem>? ranked = null;
         (int CandidateCount, IReadOnlyList<MemoryRecallSource> Sources)? indexed = null;
@@ -72,17 +70,10 @@ public sealed partial class LocalAgMemoryMcpRuntime
         // Query requests must search canonical data: a partial warm hit cannot prove that better answers are absent.
         if (mode == "working" && string.IsNullOrWhiteSpace(query))
         {
-            foreach (var resident in state.Warm.Values)
-            {
-                if (resident.ExpiresAtUtc <= now) continue;
-                var source = await _store.GetAsync(AgentScopes, new(resident.SourceId), cancellationToken).ConfigureAwait(false);
-                if (source is null || !IsActive(source) || source.Version != resident.SourceRevision) continue;
-                if (!HasCurrentWarmResidency(state, source, now)) continue;
-                residents.Add(source);
-                if (residents.Count == 10) break;
-            }
+            state = await _knowledgeStore.ReadWarmProjectionAsync(KnowledgeProfileRef, now, cancellationToken).ConfigureAwait(false);
+            residents = await ReadRankedWarmAsync(state, now, cancellationToken).ConfigureAwait(false);
         }
-        if (!string.IsNullOrWhiteSpace(query))
+        else
         {
             if (facets.Count != 0 || projectRanking)
                 ranked = await SearchTaskContextFacetsAsync(eligibility, query, facets, cancellationToken).ConfigureAwait(false);
@@ -91,7 +82,13 @@ public sealed partial class LocalAgMemoryMcpRuntime
                     _configuration.UseBm25Recall, cancellationToken).ConfigureAwait(false);
             else
                 ranked = (await SearchAgentCandidatesAsync(eligibility, query, WorkingContextCandidates, cancellationToken).ConfigureAwait(false)).Items;
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            if (ranked is not null) foreach (var candidate in ranked) ids.Add(candidate.Id.Value);
+            if (indexed is not null) foreach (var source in indexed.Value.Sources) ids.Add(source.Id.Value);
+            state = await _knowledgeStore.ReadProjectionAsync(KnowledgeProfileRef, ids, cancellationToken).ConfigureAwait(false);
         }
+        var workingState = taskKey is null ? state : await TaskKnowledge(taskKey).GetAsync(cancellationToken).ConfigureAwait(false);
+        var working = mode == "working" && workingState.WorkingSet?.ExpiresAtUtc > DateTimeOffset.UtcNow ? workingState.WorkingSet : null;
         var selected = new List<KnowledgeContextItem>();
         var context = new KnowledgeContextView(selected, working, 0, indexed?.CandidateCount ?? ranked?.Count ?? residents.Count, mode, WorkingContextPolicy)
         {

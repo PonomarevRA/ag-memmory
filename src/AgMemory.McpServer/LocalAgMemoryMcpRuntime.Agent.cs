@@ -155,6 +155,10 @@ public sealed partial class LocalAgMemoryMcpRuntime
     {
         try { return AgentResponse<T>.Success(await operation().ConfigureAwait(false)); }
         catch (OperationCanceledException) { throw; }
+        catch (CapacityException error)
+        {
+            return new("agmemory-agent-v2", default, new("capacity_exceeded", false, error.Action) { Capacity = error.Details });
+        }
         catch (AgentRequestException error)
         {
             var action = error.Retryable ? "retry_or_reconcile" : error.Code == "reference_unavailable" ? "recall_again" : "correct_request";

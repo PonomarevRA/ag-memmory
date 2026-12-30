@@ -196,10 +196,15 @@ public sealed partial class KnowledgeFileStore : IKnowledgeStore
     {
         if (File.Exists(path)) return;
         var count = reserved;
-        if (count >= _options.MaximumProfiles) throw new InvalidDataException("Knowledge profile capacity reached.");
+        if (count >= _options.MaximumProfiles) throw ProfileLimit(count);
         foreach (var unused in Directory.EnumerateFiles(_directory, "*.json"))
-            if (++count >= _options.MaximumProfiles) throw new InvalidDataException("Knowledge profile capacity reached.");
+            if (++count >= _options.MaximumProfiles)
+                throw ProfileLimit(count);
     }
+
+    /// <summary>Include committed profiles whose compatibility documents are still pending.</summary>
+    private InvalidDataException ProfileLimit(int count) => new("Knowledge profile capacity reached.",
+        new KnowledgeQuotaException(KnowledgeResource.KnowledgeProfiles, count, _options.MaximumProfiles));
 
     /// <summary>Writes and flushes a private temporary file, then publishes one complete generation with atomic replacement.</summary>
     private void Publish(string path, KnowledgeState state, CancellationToken cancellationToken)

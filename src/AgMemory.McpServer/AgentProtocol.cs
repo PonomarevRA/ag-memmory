@@ -9,7 +9,25 @@ public sealed record AgentResponse<T>(string SchemaVersion, T? Data, AgentError?
     public static AgentResponse<T> Failure(string code, bool retryable = false, string action = "correct_request") =>
         new("agmemory-agent-v2", default, new(code, retryable, action));
 }
-public sealed record AgentError(string Code, bool Retryable, string Action);
+public sealed record AgentError(string Code, bool Retryable, string Action)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CapacityFailure? Capacity { get; init; }
+}
+
+/// <summary>Allowlisted resource counts. Deferred means this exact classification is recoverable by requestKey.</summary>
+public sealed record CapacityFailure(string Reason, string Scope, long Used, long Limit, bool Deferred = false)
+{
+    /// <summary>Identifies shared-library operations even when the exhausted resource is a namespace-wide ledger.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Library { get; init; }
+}
+
+internal sealed class CapacityException(CapacityFailure details, string action) : Exception
+{
+    public CapacityFailure Details { get; } = details;
+    public string Action { get; } = action;
+}
 public sealed record AgentCapabilities(string ProfileRef, string RetrievalMode, int MaxCandidates, int MaxBudget,
     int ReferenceLifetimeSeconds, string[] Operations, string Authority, string ContentTrust)
 {

@@ -57,7 +57,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         var scopedKey = SharedProcedureRequestKey(requestKey);
         return _sharedProcedureLibrary.Value.SaveProcedureAsync(null, 0, goal, aliases, applicability, preconditions,
             steps, verification, null, scopedKey, cancellationToken);
-    }, UsageAuditOperation.Remember);
+    }, UsageAuditOperation.Remember, shared: true);
 
     /// <summary>Isolates replay keys by publishing profile within the shared library.</summary>
     private string SharedProcedureRequestKey(string requestKey) =>

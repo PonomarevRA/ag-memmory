@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using AgMemory.Contracts;
+using AgMemory.McpServer;
 using AgMemory.Storage.LanceDb;
 using AgMemory.Web.Features.Knowledge;
 using AgMemory.Web.Features.MemoryGraph;
@@ -127,9 +128,7 @@ public sealed class KnowledgeEndpointTests : IDisposable
         state.Feedback.Add("recent", new("recent", "task", KnowledgeFeedbackKind.Helpful, 1, now.AddDays(-2)));
         state.Presentations.Add("old", new("old", "current", 1, "other", now.AddDays(-9), now.AddDays(-8)));
         state.Feedback.Add("old", new("old", "other", KnowledgeFeedbackKind.Harmful, 1, now.AddDays(-9)));
-        var eligibleSourceIds = new HashSet<string>(StringComparer.Ordinal);
-        var cards = await LocalKnowledgeFeature.ReadSourcesAsync(state, scope,
-            id => Task.FromResult<MemoryRecord?>(records.GetValueOrDefault(id)), now, eligibleSourceIds);
+        var cards = LocalKnowledgeFeature.ReadSources(state, scope, records, now);
         var card = Assert.Single(cards);
         Assert.Equal("L11", card.Class);
         Assert.Null(card.Windows[0].Utility);
@@ -138,10 +137,210 @@ public sealed class KnowledgeEndpointTests : IDisposable
         Assert.Equal(2, card.Windows[2].RatingSampleSize);
         Assert.Equal(.5, card.Windows[2].Utility);
         Assert.DoesNotContain("current", JsonSerializer.Serialize(card));
-        Assert.Empty(LocalKnowledgeFeature.Project(state, eligibleSourceIds).ReviewReasons);
+        var store = new KnowledgeFileStore(_path);
+        var journal = new KnowledgeJournalStore(_path);
+        var current = new Dictionary<string, long> { ["current"] = 1, ["stale"] = 2 };
+        Assert.True(await store.CompareExchangeAsync("before", 0, state with { Version = 1 }, default));
+        var before = await journal.ReadOverviewAsync("before", current, 0, 50, default);
+        Assert.Empty(before.Usage.ReviewReasons);
+        Assert.Equal(1, before.Usage.CurrentClassified);
+        Assert.Equal(6, before.Usage.StoredMetadata);
         state.Presentations.Add("current-incorrect", new("current-incorrect", "current", 1, "third", now, now.AddDays(1)));
         state.Feedback.Add("current-incorrect", new("current-incorrect", "third", KnowledgeFeedbackKind.Incorrect, 1, now));
-        Assert.Equal(1, LocalKnowledgeFeature.Project(state, eligibleSourceIds).ReviewReasons["reported_content_issue"]);
+        Assert.True(await store.CompareExchangeAsync("after", 0, state with { Version = 1 }, default));
+        var after = await journal.ReadOverviewAsync("after", current, 0, 50, default);
+        Assert.Equal(1, after.Usage.ReviewReasons["reported_content_issue"]);
+    }
+
+    /// <summary>Use one real journal and exact scope for MCP and Web. Review proposals on the final page must count on page one.</summary>
+    [Fact]
+    public async Task SecondPageAndMcpReviewAgreeAfterAStaleSourceIsSkipped()
+    {
+        var options = Options();
+        var config = options.TryCreate(_path)!;
+        var mcpConfig = LocalAgMemoryMcpConfiguration.Create(config.StoragePath, config.Actor.Value, config.Scope.TenantId.Value);
+        await using var runtime = new LocalAgMemoryMcpRuntime(mcpConfig);
+        var tools = new AgMemoryTools(runtime);
+        var citations = new Dictionary<string, string>();
+        for (var index = 0; index < 52; index++)
+        {
+            var content = $"Synthetic catalogue item {index}.";
+            using var receipt = JsonDocument.Parse(await tools.RememberAsync(content, "Outcome", includeCitation: true));
+            var citation = receipt.RootElement.GetProperty("CitationRef").GetString()!;
+            citations.Add(content, citation);
+            Assert.Null((await runtime.KnowledgeMetadataAsync(citation, "Experience", "fixture", $"classify_{index}")).Error);
+        }
+        Assert.Null((await runtime.AgentCorrectAsync(citations.Values.First(), 1, "withdraw", null, default)).Error);
+        var feature = new LocalKnowledgeFeature(options, _path);
+        var last = await feature.ReadAsync(default, offset: 50);
+        var final = Assert.Single(last.Sources);
+        var shown = await runtime.KnowledgePresentAsync(citations[final.Preview], "task", "present");
+        Assert.Null((await runtime.KnowledgeFeedbackAsync(shown.Data!.ReceiptRef, "Incorrect", 0, "feedback")).Error);
+        var first = await feature.ReadAsync(default);
+        var overview = (await runtime.KnowledgeCapabilitiesAsync(true)).Data!.Usage!;
+        var proposal = Assert.Single((await runtime.KnowledgeReviewAsync()).Data!);
+        Assert.Equal(final.Preview, (await runtime.AgentResolveAsync(proposal.CitationRef, default)).Data!.Content);
+        Assert.Equal(50, first.Sources.Count);
+        Assert.DoesNotContain(first.Sources, source => source.Preview == final.Preview);
+        Assert.True(first.HasMore);
+        Assert.Equal(52, first.Usage!.StoredMetadata);
+        Assert.Equal(51, first.ClassifiedCount);
+        Assert.Equal(1, first.ReviewReasons[proposal.Reason]);
+        Assert.Equal(JsonSerializer.Serialize(overview), JsonSerializer.Serialize(first.Usage));
+        var context = Context("127.0.0.1");
+        context.Request.QueryString = new("?page=2");
+        var result = await KnowledgeEndpoint.HandleAsync(context, new Environment(true), feature, default);
+        await result.ExecuteAsync(context);
+        using var body = JsonDocument.Parse(ReadBody(context));
+        Assert.Equal(first.SnapshotVersion, body.RootElement.GetProperty("snapshotVersion").GetInt64());
+        Assert.Equal(50, body.RootElement.GetProperty("offset").GetInt32());
+        Assert.False(body.RootElement.GetProperty("hasMore").GetBoolean());
+        var card = Assert.Single(body.RootElement.GetProperty("sources").EnumerateArray());
+        Assert.Equal(final.Preview, card.GetProperty("preview").GetString());
+        Assert.Equal(4, card.GetProperty("windows").GetArrayLength());
+        Assert.Equal(1, card.GetProperty("windows")[3].GetProperty("presented").GetInt32());
+        Assert.Equal(1, body.RootElement.GetProperty("reviewReasons").GetProperty(proposal.Reason).GetInt32());
+    }
+
+    /// <summary>
+    /// An old link follows the new last page after withdrawal. Explicit offsets retain the empty slice.
+    /// The historical vote survives withdrawal but cannot produce a review for the removed source.
+    /// </summary>
+    [Fact]
+    public async Task LastPageRecoversAfterWithdrawalAndPreservesHistory()
+    {
+        var options = Options();
+        var config = options.TryCreate(_path)!;
+        await using var runtime = new LocalAgMemoryMcpRuntime(
+            LocalAgMemoryMcpConfiguration.Create(config.StoragePath, config.Actor.Value, config.Scope.TenantId.Value));
+        var tools = new AgMemoryTools(runtime);
+        var citations = new Dictionary<string, string>();
+        for (var i = 0; i < 5; i++)
+        {
+            var text = $"Synthetic source {i}.";
+            using var saved = JsonDocument.Parse(await tools.RememberAsync(text, "Outcome", includeCitation: true));
+            var citation = saved.RootElement.GetProperty("CitationRef").GetString()!;
+            citations.Add(text, citation);
+            Assert.Null((await runtime.KnowledgeMetadataAsync(citation, "Experience", "fixture", $"label{i}")).Error);
+        }
+        var last = await ReadPageAsync(options, "?page=3&limit=2");
+        var final = Assert.Single(last.Sources);
+        var shown = await runtime.KnowledgePresentAsync(citations[final.Preview], "task", "shown");
+        Assert.Null((await runtime.KnowledgeFeedbackAsync(shown.Data!.ReceiptRef, "Incorrect", 0, "incorrect")).Error);
+        var voted = await ReadPageAsync(options, "?page=3&limit=2");
+        Assert.Equal(4, voted.Offset);
+        Assert.Equal(final.Preview, Assert.Single(voted.Sources).Preview);
+        Assert.Equal(1, voted.ReviewReasons["reported_content_issue"]);
+        Assert.True(voted.SnapshotVersion > last.SnapshotVersion);
+
+        Assert.Null((await runtime.AgentCorrectAsync(citations[final.Preview], 1, "withdraw", null, default)).Error);
+        var adjusted = await ReadPageAsync(options, "?page=3&limit=2");
+        Assert.Equal(2, adjusted.Offset);
+        Assert.False(adjusted.HasMore);
+        Assert.Equal(2, adjusted.Sources.Count);
+        Assert.DoesNotContain(adjusted.Sources, source => source.Preview == final.Preview);
+        Assert.Equal(5, adjusted.Usage!.StoredMetadata);
+        Assert.Equal(4, adjusted.Usage.CurrentMetadata);
+        Assert.Equal(1, adjusted.PresentationCount);
+        Assert.Equal(1, adjusted.Feedback["Incorrect"]);
+        Assert.Empty(adjusted.ReviewReasons);
+        var slice = await ReadPageAsync(options, "?offset=4&limit=2");
+        Assert.Equal(4, slice.Offset);
+        Assert.Empty(slice.Sources);
+    }
+
+    /// <summary>
+    /// A vote can be newer than its presentation. Expiry closes voting but preserves both
+    /// events and their independent observation windows when the journal is reopened.
+    /// </summary>
+    [Fact]
+    public async Task ExpiredPresentationRetainsItsVoteInTheAppropriateWindows()
+    {
+        var options = Options();
+        var config = options.TryCreate(_path)!;
+        var profile = KnowledgeProfileIdentity.Get(config.StoragePath, config.Actor, config.Scope);
+        await using var runtime = new LocalAgMemoryMcpRuntime(
+            LocalAgMemoryMcpConfiguration.Create(config.StoragePath, config.Actor.Value, config.Scope.TenantId.Value));
+        var tools = new AgMemoryTools(runtime);
+        await tools.RememberAsync("Synthetic delayed vote.", "Outcome");
+        await using var canonical = new LanceDbMemoryStore(new(config.StoragePath));
+        var source = Assert.Single(await canonical.ReadKnowledgeRevisionsAsync(config.Scope, default));
+        var store = new KnowledgeJournalStore(config.StoragePath);
+        var label = new KnowledgeMetadata(source.Key, source.Value, KnowledgeClass.Experience, FoundationStatus.None, "fixture", null);
+        var now = DateTimeOffset.UtcNow;
+        var eventTime = now.AddDays(-31);
+        var service = new AgMemory.Core.KnowledgeService(store, profile, () => eventTime);
+        await service.SetMetadataAsync(label, 0, "classify");
+        await service.PresentAsync(source.Key, source.Value, "old", "long_ago");
+        eventTime = now.AddDays(-7).AddHours(-1);
+        var exposure = await service.PresentAsync(source.Key, source.Value, "recent", "show");
+        eventTime = now.AddDays(-7).AddHours(1);
+        await service.FeedbackAsync(exposure.Receipt, KnowledgeFeedbackKind.Helpful, 0, "helpful");
+        eventTime = now;
+        var failed = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.FeedbackAsync(exposure.Receipt, KnowledgeFeedbackKind.Applied, 0, "expired"));
+        Assert.Equal("presentation_unavailable", failed.Message);
+
+        var page = await ReadPageAsync(options, "?page=1");
+        Assert.Equal(2, page.PresentationCount);
+        Assert.Equal(1, page.Feedback["Helpful"]);
+        Assert.Equal(now.AddDays(-7).AddHours(1), page.Usage!.LastMutationUtc);
+        var windows = Assert.Single(page.Sources).Windows;
+        Assert.Equal([1, 7, 30, 0], windows.Select(item => item.Days));
+        Assert.Equal([0, 0, 1, 2], windows.Select(item => item.Presented));
+        Assert.Equal([0, 1, 1, 1], windows.Select(item => item.RatingSampleSize));
+        Assert.All(windows, item => Assert.Equal(0, item.Applied));
+    }
+
+    /// <summary>A procedures-only last page must not repeat sources from earlier pages.</summary>
+    [Fact]
+    public async Task OversizedPageUsesTheLastProcedureEvenWhenThereAreNoClassifications()
+    {
+        var options = Options();
+        var config = options.TryCreate(_path)!;
+        var profile = KnowledgeProfileIdentity.Get(config.StoragePath, config.Actor, config.Scope);
+        var state = new KnowledgeState { Version = 1 };
+        foreach (var key in new[] { "a", "b", "c" })
+            state.Procedures.Add(key, new(key, 1, key, [], "local", "access", "fetch", "check", null, DateTimeOffset.UnixEpoch));
+        Assert.True(await new KnowledgeFileStore(config.StoragePath).CompareExchangeAsync(profile, 0, state, default));
+        var page = await ReadPageAsync(options, "?page=1073741824&limit=2");
+        Assert.Equal(2, page.Offset);
+        Assert.Equal("c", Assert.Single(page.Procedures).Goal);
+        Assert.Empty(page.Sources);
+        Assert.False(page.HasMore);
+    }
+
+    /// <summary>Exercise query parsing, the configured exact authority and the browser JSON response together.</summary>
+    private async Task<KnowledgeApiResponse> ReadPageAsync(MemoryGraphHostOptions options, string query)
+    {
+        var context = Context("127.0.0.1");
+        context.Request.QueryString = new(query);
+        var result = await KnowledgeEndpoint.HandleAsync(context, new Environment(true), new(options, _path), default);
+        Assert.IsType<KnowledgeJsonResult>(result);
+        await result.ExecuteAsync(context);
+        var body = JsonSerializer.Deserialize<KnowledgeApiResponse>(ReadBody(context), JsonSerializerOptions.Web)!;
+        Assert.Equal("available", body.Status);
+        return body;
+    }
+
+    /// <summary>Out-of-range paging arguments are rejected before creation of a storage directory.</summary>
+    [Theory]
+    [InlineData("?page=0")]
+    [InlineData("?limit=51")]
+    [InlineData("?offset=-1")]
+    [InlineData("?page=2147483647")]
+    [InlineData("?page=1073741825&limit=2")]
+    [InlineData("?page=1&page=2")]
+    [InlineData("?offset=1&offset=2")]
+    [InlineData("?limit=0")]
+    [InlineData("?page=1&offset=0")]
+    public async Task RejectsInvalidPage(string query)
+    {
+        var context = Context("::1");
+        context.Request.QueryString = new(query);
+        var result = await KnowledgeEndpoint.HandleAsync(context, new Environment(true), new(Options(), _path), default);
+        Assert.Equal(400, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
+        Assert.False(Directory.Exists(_path));
     }
 
     private MemoryGraphHostOptions Options() => new() { Enabled = true, StoragePath = Path.Combine(_path, "store"), ActorId = "private-actor", Scope = new() { TenantId = "private-tenant" } };

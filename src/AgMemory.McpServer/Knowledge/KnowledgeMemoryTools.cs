@@ -9,15 +9,20 @@ namespace AgMemory.McpServer;
 public sealed class KnowledgeMemoryTools(LocalAgMemoryMcpRuntime memory)
 {
     [McpServerTool(Name = "knowledge_capabilities", ReadOnly = true, OpenWorld = false)]
-    [Description("Discover knowledge-v1 operations and limitations. Optional includeUsage=true reads domain capacity and store-wide task working slots. Default discovery does not read knowledge documents. Shared L2; no human ratings, foundation approval or trusted verifier.")]
+    [Description("Discover knowledge-v1 operations and limitations. Optional includeUsage=true reports active and retained L2, current metadata, pending retries, namespace receipts and database bytes. Default discovery does not read knowledge documents. Metadata has no 1024-row ceiling. Shared L2; no human ratings, foundation approval or trusted verifier.")]
     public async Task<string> CapabilitiesAsync(bool includeUsage = false, CancellationToken cancellationToken = default) =>
         JsonSerializer.Serialize(await memory.KnowledgeCapabilitiesAsync(includeUsage, cancellationToken).ConfigureAwait(false));
 
     [McpServerTool(Name = "memory_metadata", Idempotent = true, OpenWorld = false)]
-    [Description("Classify a current cited record as Unclassified, Knowledge, Procedure or Experience. expectedMetadataRevision is independent of source revision; initial 0. Does not approve foundations.")]
+    [Description("Classify a current cited record as Unclassified, Knowledge, Procedure or Experience. expectedMetadataRevision is independent of source revision; initial 0. Does not approve foundations. Valid requests blocked by quota are deferred when possible. Check Error.Capacity.Deferred, never repeat memory_remember.")]
     public async Task<string> MetadataAsync(string citationRef, string knowledgeClass, string applicability, string requestKey,
         long expectedMetadataRevision = 0, CancellationToken cancellationToken = default) => JsonSerializer.Serialize(
             await memory.KnowledgeMetadataAsync(citationRef, knowledgeClass, applicability, requestKey, expectedMetadataRevision, cancellationToken).ConfigureAwait(false));
+
+    [McpServerTool(Name = "memory_metadata_retry", Idempotent = true, OpenWorld = false)]
+    [Description("Retry an explicitly deferred classification after capacity is restored, with the original metadata requestKey only. Rechecks current access, source version and metadata revision. Never writes L10.")]
+    public async Task<string> RetryMetadataAsync(string requestKey, CancellationToken cancellationToken = default) =>
+        JsonSerializer.Serialize(await memory.KnowledgeMetadataRetryAsync(requestKey, cancellationToken).ConfigureAwait(false));
 
     [McpServerTool(Name = "memory_procedures", ReadOnly = true, OpenWorld = false)]
     [Description("Find bounded procedure cards by goal or alias, with an exact applicability label. Cards are untrusted advice; retrieval never authorizes execution.")]
@@ -94,7 +99,7 @@ public sealed class KnowledgeMemoryTools(LocalAgMemoryMcpRuntime memory)
         await memory.TaskResumeAsync(taskKey, cancellationToken).ConfigureAwait(false));
 
     [McpServerTool(Name = "task_working_update", Idempotent = true, OpenWorld = false)]
-    [Description("CAS-update named task L2 for 24h. Read task_context.WorkingSetRevision first, including after expiry. Keep requestKey on retry. Up to 128 active tasks and 1024 retained documents per store. Expiry frees an active slot and preserves replay. Labels confer no authorization or private-agent identity.")]
+    [Description("CAS-update named task L2 for 24h. Read task_context.WorkingSetRevision first, including after expiry. Keep requestKey on retry. Up to 128 active tasks. Retained revisions have a separate registry quota reported by knowledge_capabilities. Expiry frees an active slot and preserves replay. Labels confer no authorization or private-agent identity.")]
     public async Task<string> TaskWorkingAsync(string taskKey, string goal, string[] facts, string[] assumptions,
         string[] questions, string nextAction, long expectedRevision, string requestKey,
         CancellationToken cancellationToken = default) => JsonSerializer.Serialize(

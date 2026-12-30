@@ -128,11 +128,16 @@ public sealed partial class LocalAgMemoryMcpRuntime : IAsyncDisposable
     private readonly ActivityObserver? _activity;
 
     public LocalAgMemoryMcpRuntime(LocalAgMemoryMcpConfiguration configuration, IUsageAuditStore? auditStore = null)
+        : this(configuration, auditStore, null) { }
+
+    /// <summary>Tests can exercise a reduced receipt quota without changing production settings.</summary>
+    internal LocalAgMemoryMcpRuntime(LocalAgMemoryMcpConfiguration configuration, IUsageAuditStore? auditStore,
+        KnowledgeJournalStore? knowledgeStore)
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
-        _knowledgeStore = new(configuration.StoragePath);
+        _knowledgeStore = knowledgeStore ?? new(configuration.StoragePath);
         _taskKnowledgeStore = new(configuration.StoragePath, taskWorking: true);
-        _sharedProcedureLibrary = new(() => new LocalAgMemoryMcpRuntime(SharedProcedureConfiguration(configuration)));
+        _sharedProcedureLibrary = new(() => new LocalAgMemoryMcpRuntime(SharedProcedureConfiguration(configuration), null, knowledgeStore));
         // Activity is independent of the legacy opt-in audit. Failure to initialize never disables memory work.
         try
         {

@@ -2,6 +2,7 @@ using AgMemory.Contracts;
 using System.Runtime.CompilerServices;
 using AgMemory.Core;
 using AgMemory.Storage.LanceDb;
+using Microsoft.Data.Sqlite;
 
 namespace AgMemory.McpServer;
 
@@ -29,18 +30,9 @@ public sealed partial class LocalAgMemoryMcpRuntime
     public Task<AgentResponse<KnowledgeCapabilitiesView>> KnowledgeCapabilitiesAsync(bool includeUsage,
         CancellationToken cancellationToken = default) => SafeAgentAsync(async () =>
     {
-        var capacity = includeUsage ? KnowledgeService.GetCapacity(await Knowledge.GetAsync(cancellationToken).ConfigureAwait(false)) : null;
-        if (capacity is not null)
-        {
-            var profileUsed = await _knowledgeStore.CountRequestsAsync(KnowledgeProfileRef, cancellationToken).ConfigureAwait(false);
-            var used = await _knowledgeStore.CountNamespaceRequestsAsync(KnowledgeProfileRef, cancellationToken).ConfigureAwait(false);
-            var collections = capacity.Collections.ToList();
-            collections[0] = new("requests", used, _knowledgeStore.MaximumRequests, Math.Max(0, _knowledgeStore.MaximumRequests - used), used >= _knowledgeStore.MaximumRequests * .8);
-            capacity = capacity with { Collections = collections, ReplayRetention = "durable_journal_no_eviction_namespace_limits_apply",
-                RequestCountScope = "namespace", ProfileRequestCount = profileUsed };
-        }
+        var overview = includeUsage ? await KnowledgeOverviewAsync(cancellationToken).ConfigureAwait(false) : null;
         return new KnowledgeCapabilitiesView("agmemory-knowledge-v1", _agentReferences.Value.ProfileRef,
-            ["memory_metadata", "memory_procedures", "memory_procedure", "memory_occurrence", "memory_application",
+            ["memory_metadata", "memory_metadata_retry", "memory_procedures", "memory_procedure", "memory_occurrence", "memory_application",
              "memory_present", "memory_feedback", "memory_occurrence_update", "working_update", "working_context",
              "task_working_update", "task_context", "task_context_compact", "task_resume", "memory_claim", "memory_claims", "memory_evidence",
              "memory_procedure_facets", "memory_procedure_discovery", "memory_shared_procedure_discovery", "memory_shared_procedure_publish",
@@ -48,11 +40,12 @@ public sealed partial class LocalAgMemoryMcpRuntime
              "memory_temporary_note_create", "memory_temporary_notes", "memory_temporary_note_read",
              "memory_mcp_chain_save", "memory_mcp_chains"],
             "shared_configured_authority", "caller_labels_unverified", false, false, false, MaximumWorkingContextBudget, "explicit_reversible_warm_exclusion")
-        { KnowledgeProfileRef = KnowledgeProfileRef, KnowledgeSharing = _configuration.KnowledgeTeamId is null ? "actor" : "local_team", Capacity = capacity,
+        { KnowledgeProfileRef = KnowledgeProfileRef, KnowledgeSharing = _configuration.KnowledgeTeamId is null ? "actor" : "local_team", Capacity = overview is null ? null : JournalCapacity(overview),
+          Usage = overview?.Usage,
           TaskWorkingCapacity = includeUsage
               ? await _taskKnowledgeStore.ReadTaskWorkingCapacityAsync(cancellationToken).ConfigureAwait(false)
               : null,
-          KnowledgeStorage = "journal_v2",
+          KnowledgeStorage = "journal_v3",
           JournalMaximumDatabaseBytes = KnowledgeJournalStore.MaximumDatabaseBytes };
     }, UsageAuditOperation.Status);
 
@@ -64,9 +57,14 @@ public sealed partial class LocalAgMemoryMcpRuntime
         var source = await CurrentKnowledgeSourceAsync(citationRef, cancellationToken).ConfigureAwait(false);
         ValidateAgentText(applicability, 1000);
         var kind = ParseKnowledgeEnum<KnowledgeClass>(knowledgeClass);
-        var result = await Knowledge.SetMetadataAsync(new(source.Id.Value, source.Version, kind, FoundationStatus.None,
-            applicability, null), expectedMetadataRevision, requestKey, cancellationToken).ConfigureAwait(false);
-        return result with { Key = string.Empty };
+        var intent = new KnowledgeMetadataIntent(new(source.Id.Value, source.Version, kind, FoundationStatus.None,
+            applicability, null), expectedMetadataRevision);
+        var (prior, hasQueue) = await _knowledgeStore.ReadIntentAsync(KnowledgeProfileRef, IntentDigest(requestKey), cancellationToken).ConfigureAwait(false);
+        if (prior is { ResultRevision: null } && prior != intent) throw new AgentRequestException("request_conflict");
+        var result = await ClassifyAsync(requestKey, intent, prior is { ResultRevision: null }, cancellationToken).ConfigureAwait(false);
+        if (hasQueue && result.Outcome == "updated")
+            await ResumeOneDeferredAsync(cancellationToken).ConfigureAwait(false);
+        return result;
     });
 
     /// <summary>Returns applicable procedure revisions as data with actor/profile-bound opaque locators.</summary>
@@ -76,8 +74,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         ValidateAgentText(query, 1000); ValidateAgentText(environment, 500);
         _activity?.Query(query);
         if (limit is < 1 or > 10) throw new ArgumentException("Invalid limit.");
-        var service = Knowledge;
-        var state = await service.GetAsync(cancellationToken).ConfigureAwait(false);
+        var state = await KnowledgeBaseAsync(cancellationToken).ConfigureAwait(false);
         var selected = KnowledgeService.FindProcedures(state, query, environment, limit);
         var views = new List<KnowledgeProcedureView>();
         foreach (var procedure in selected) views.Add(ToKnowledgeProcedure(procedure));
@@ -112,7 +109,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
             steps, verification, runbookRef, DateTimeOffset.UtcNow);
         var service = Knowledge;
         var result = await service.UpsertProcedureAsync(procedure, expectedRevision, requestKey, cancellationToken).ConfigureAwait(false);
-        var state = await service.GetAsync(cancellationToken).ConfigureAwait(false);
+        var state = await KnowledgeBaseAsync(cancellationToken).ConfigureAwait(false);
         foreach (var saved in state.ProcedureHistory.Values)
             if (saved.Key == result.Key && saved.Revision == result.Revision) return ToKnowledgeProcedure(saved);
         throw new AgentRequestException("reference_unavailable");
@@ -173,9 +170,9 @@ public sealed partial class LocalAgMemoryMcpRuntime
         ValidateRequestKey(requestKey);
         var reference = ReadKnowledgeReference(receiptRef, PresentationPurpose);
         var service = Knowledge;
-        var state = await service.GetAsync(cancellationToken).ConfigureAwait(false);
         var receipt = reference.Id[PresentationPurpose.Length..];
-        if (!state.Presentations.TryGetValue(receipt, out var presentation)) throw new AgentRequestException("reference_unavailable");
+        var presentation = await _knowledgeStore.ReadPresentationAsync(KnowledgeProfileRef, receipt, cancellationToken).ConfigureAwait(false)
+            ?? throw new AgentRequestException("reference_unavailable");
         var current = await _store.GetAsync(AgentScopes, new(presentation.SourceId), cancellationToken).ConfigureAwait(false);
         if (current is null || !IsActive(current) || current.Version != presentation.SourceRevision)
             throw new AgentRequestException("reference_unavailable");
@@ -215,13 +212,13 @@ public sealed partial class LocalAgMemoryMcpRuntime
     public Task<AgentResponse<IReadOnlyList<KnowledgeReviewView>>> KnowledgeReviewAsync(CancellationToken cancellationToken = default) =>
         SafeKnowledgeAsync(async () =>
         {
-            var service = Knowledge;
-            var state = await service.GetAsync(cancellationToken).ConfigureAwait(false);
+            var overview = await KnowledgeOverviewAsync(cancellationToken).ConfigureAwait(false);
+            var sources = await _store.ReadKnowledgeSourcesAsync(_configuration.Scope,
+                overview.Reviews.Select(item => item.SourceId).ToArray(), cancellationToken).ConfigureAwait(false);
             var views = new List<KnowledgeReviewView>();
-            foreach (var item in KnowledgeService.Review(state))
+            foreach (var item in overview.Reviews)
             {
-                var source = await _store.GetAsync(AgentScopes, new(item.SourceId), cancellationToken).ConfigureAwait(false);
-                if (source is null || !IsActive(source) || source.Version != item.SourceRevision) continue;
+                if (!sources.TryGetValue(item.SourceId, out var source) || !IsActive(source) || source.Version != item.SourceRevision) continue;
                 views.Add(new(ToAgentMemory(source).CitationRef, source.Version, item.Reason, item.WarmExcluded));
                 if (views.Count == 32) break;
             }
@@ -240,14 +237,27 @@ public sealed partial class LocalAgMemoryMcpRuntime
 
     /// <summary>Maps feature validation/conflicts without exposing provider errors, IDs, paths or caller payloads.</summary>
     private Task<AgentResponse<T>> SafeKnowledgeAsync<T>(Func<Task<T>> operation,
-        UsageAuditOperation auditOperation = UsageAuditOperation.Recall, [CallerMemberName] string operationName = "unknown") => SafeAgentAsync(async () =>
+        UsageAuditOperation auditOperation = UsageAuditOperation.Recall, bool shared = false,
+        [CallerMemberName] string operationName = "unknown") => SafeAgentAsync(async () =>
     {
         try { return await operation().ConfigureAwait(false); }
+        catch (KnowledgeDocumentCapacityException error)
+        {
+            throw DocumentCapacity(error, shared);
+        }
+        catch (Exception error) when (error.InnerException is KnowledgeQuotaException quota)
+        {
+            throw QuotaCapacity(quota, shared);
+        }
+        catch (SqliteException error) when (error.SqliteErrorCode == 13)
+        {
+            var owner = shared ? _sharedProcedureLibrary.Value : this;
+            throw owner.DatabaseCapacity(operationName, shared);
+        }
         catch (InvalidOperationException error)
         {
             var code = error.Message switch
             {
-                "knowledge_capacity_exceeded" => "capacity_exceeded",
                 "knowledge_conflict" or "occurrence_conflict" or "application_conflict" => "request_conflict",
                 "presentation_unavailable" or "procedure_unavailable" or "source_unavailable" or "occurrence_unavailable" => "reference_unavailable",
                 "foundation_protected" => "authority_unavailable",

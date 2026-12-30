@@ -35,11 +35,15 @@ public sealed record KnowledgeCapabilitiesView(string SchemaVersion, string Prof
     public string KnowledgeSharing { get; init; } = "actor";
     /// <summary>Included only when requested; discovery without usage does not open knowledge storage.</summary>
     public KnowledgeCapacity? Capacity { get; init; }
-    public string TaskWorkingStorage { get; init; } = "separate_bounded_journal_v2_namespace";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public KnowledgeJournalUsage? Usage { get; init; }
+    public string TaskWorkingStorage { get; init; } = "separate_bounded_journal_v3_namespace";
     public int MaximumTaskWorkingProfiles { get; init; } = KnowledgeFileStoreOptions.DefaultMaximumProfiles;
-    public int MaximumRetainedTaskWorkingProfiles { get; init; } = KnowledgeFileStoreOptions.DefaultMaximumRetainedTaskProfiles;
+    public int MaximumRetainedTaskWorkingProfiles { get; init; } = KnowledgeJournalStore.TaskRegistryLimit;
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public TaskWorkingCapacity? TaskWorkingCapacity { get; init; }
-    public string KnowledgeStorage { get; init; } = "journal_v2";
+    public string MetadataCapacityPolicy => "indexed_rows_no_1024_entry_limit_database_and_receipt_quotas_apply";
+    public int MaximumPendingClassifications => KnowledgeJournalStore.MaximumPendingIntents;
+    public string KnowledgeStorage { get; init; } = "journal_v3";
     public int? JournalMaximumDatabaseBytes { get; init; }
 }

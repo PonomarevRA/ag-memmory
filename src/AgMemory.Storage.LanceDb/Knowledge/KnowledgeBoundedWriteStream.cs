@@ -1,7 +1,19 @@
 namespace AgMemory.Storage.LanceDb;
 
+internal enum KnowledgeDocumentKind { Profile, Task, Annotations, TemporaryNotes }
+
+/// <summary>Describes a rejected replacement using the last committed document size, never the partial output.</summary>
+internal sealed class KnowledgeDocumentCapacityException(KnowledgeDocumentKind kind, long usedBytes, long limitBytes)
+    : IOException("The proposed knowledge document exceeds its byte quota.")
+{
+    public KnowledgeDocumentKind Kind { get; } = kind;
+    public long UsedBytes { get; } = usedBytes;
+    public long LimitBytes { get; } = limitBytes;
+}
+
 /// <summary>Stops JSON serialization before a document can exceed its disk budget; the caller owns the inner stream.</summary>
-internal sealed class KnowledgeBoundedWriteStream(Stream inner, long maximumBytes) : Stream
+internal sealed class KnowledgeBoundedWriteStream(Stream inner, long maximumBytes,
+    KnowledgeDocumentKind? kind = null, long committedBytes = 0) : Stream
 {
     public override bool CanRead => false;
     public override bool CanSeek => false;
@@ -15,7 +27,12 @@ internal sealed class KnowledgeBoundedWriteStream(Stream inner, long maximumByte
     /// <summary>Checks the remaining byte budget before passing each JSON chunk to the file.</summary>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        if (buffer.Length > maximumBytes - inner.Position) throw new InvalidDataException("Knowledge document exceeds its size limit.");
+        if (buffer.Length > maximumBytes - inner.Position)
+        {
+            if (kind is { } resource) throw new KnowledgeDocumentCapacityException(resource, committedBytes, maximumBytes);
+            // Legacy file callers rely on the original validation error.
+            throw new InvalidDataException("Knowledge document exceeds its size limit.");
+        }
         inner.Write(buffer);
     }
 

@@ -15,7 +15,21 @@ public static class KnowledgeEndpoint
         context.Response.Headers.CacheControl = "no-store";
         if (!MemoryGraphAccessPolicy.AllowsStoreAccess(feature.IsConfigured, environment.IsDevelopment(), context.Connection.RemoteIpAddress))
             return new KnowledgeJsonResult(KnowledgeApiResponse.Unavailable);
-        try { return new KnowledgeJsonResult(await feature.ReadAsync(cancellationToken).ConfigureAwait(false)); }
+        var query = context.Request.Query;
+        var offset = 0;
+        var limit = 50;
+        if (query.TryGetValue("limit", out var length) && (!int.TryParse(length, out limit) || limit is < 1 or > 50))
+            return Results.BadRequest();
+        if (query.TryGetValue("offset", out var start) && (!int.TryParse(start, out offset) || offset < 0))
+            return Results.BadRequest();
+        var numberedPage = query.TryGetValue("page", out var number);
+        if (numberedPage)
+        {
+            if (query.ContainsKey("offset") || !int.TryParse(number, out var page) || page < 1 || page - 1 > int.MaxValue / limit)
+                return Results.BadRequest();
+            offset = (page - 1) * limit;
+        }
+        try { return new KnowledgeJsonResult(await feature.ReadAsync(cancellationToken, offset, limit, numberedPage).ConfigureAwait(false)); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch { return new KnowledgeJsonResult(KnowledgeApiResponse.Unavailable); }
     }

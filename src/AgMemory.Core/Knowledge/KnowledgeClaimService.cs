@@ -22,7 +22,8 @@ public sealed class KnowledgeClaimService(IKnowledgeAnnotationStore store, strin
                 if (existing.RequestFingerprint != claim.RequestFingerprint) throw new InvalidOperationException("request_conflict");
                 return existing;
             }
-            if (state.Claims.Count >= 1024) throw new InvalidOperationException("knowledge_capacity_exceeded");
+            if (state.Claims.Count >= 1024)
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.Claims, state.Claims.Count, 1024);
             if (claim.SupersedesKey is not null && (!state.Claims.TryGetValue(claim.SupersedesKey, out var previous) ||
                 previous.Subject != claim.Subject || previous.Predicate != claim.Predicate)) throw new ArgumentException("Invalid claim supersession.");
             var claims = new Dictionary<string, KnowledgeClaim>(state.Claims, StringComparer.Ordinal) { [claim.Key] = claim };
@@ -50,7 +51,8 @@ public sealed class KnowledgeClaimService(IKnowledgeAnnotationStore store, strin
                 if (existing.Fingerprint != facets.Fingerprint) throw new InvalidOperationException("request_conflict");
                 return existing;
             }
-            if (state.ProcedureFacets.Count >= 1024) throw new InvalidOperationException("knowledge_capacity_exceeded");
+            if (state.ProcedureFacets.Count >= 1024)
+                throw KnowledgeQuotaException.Rejected(KnowledgeResource.ProcedureFacets, state.ProcedureFacets.Count, 1024);
             var next = new Dictionary<string, KnowledgeProcedureFacets>(state.ProcedureFacets, StringComparer.Ordinal) { [key] = facets };
             if (await store.CompareExchangeAsync(profile, state.Version, state with { Version = state.Version + 1, ProcedureFacets = next }, token).ConfigureAwait(false)) return facets;
         }

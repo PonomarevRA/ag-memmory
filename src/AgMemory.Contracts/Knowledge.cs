@@ -77,3 +77,16 @@ public sealed record KnowledgeCapacity(IReadOnlyList<KnowledgeCollectionCapacity
     public string RequestCountScope { get; init; } = "profile";
     public int? ProfileRequestCount { get; init; }
 }
+
+/// <summary>Transactional journal adapters can run a bounded mutation under the version and replay fence.</summary>
+public interface IIndexedKnowledgeStore : IKnowledgeReplayStore
+{
+    /// <summary>Only the knowledge namespace supports indexed source and event mutations.</summary>
+    bool SupportsIndexedWrites { get; }
+    /// <summary>Check replay first, invoke the callback on a detached slice and atomically commit its delta and receipt.</summary>
+    Task<KnowledgeMutationResult> ApplyIndexedAsync(string profile, string operation, string requestKey,
+        string fingerprint, string? sourceId, string? receipt, Func<DateTimeOffset> utcNow,
+        Func<KnowledgeState, DateTimeOffset, KnowledgeMutationResult> change, CancellationToken token);
+    /// <summary>Resolve the original immutable exposure, including for an expired receipt replay.</summary>
+    Task<KnowledgePresentation?> ReadPresentationAsync(string profile, string receipt, CancellationToken token);
+}

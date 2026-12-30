@@ -19,7 +19,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         foreach (var capability in requiredCapabilities) ValidateKnowledgeKey(capability);
         var reference = ReadKnowledgeReference(procedureRef, ProcedurePurpose);
         var key = reference.Id[ProcedurePurpose.Length..];
-        var state = await Knowledge.GetAsync(cancellationToken).ConfigureAwait(false);
+        var state = await KnowledgeBaseAsync(cancellationToken).ConfigureAwait(false);
         KnowledgeProcedure? procedure = null;
         foreach (var candidate in state.ProcedureHistory.Values)
             if (candidate.Key == key && candidate.Revision == reference.Revision) { procedure = candidate; break; }
@@ -39,7 +39,7 @@ public sealed partial class LocalAgMemoryMcpRuntime
         if (environmentFamily is not null) ValidateKnowledgeKey(environmentFamily);
         foreach (var capability in capabilities) ValidateKnowledgeKey(capability);
         if (limit is < 1 or > 10) throw new ArgumentException("Invalid discovery limit.");
-        var knowledge = await Knowledge.GetAsync(cancellationToken).ConfigureAwait(false);
+        var knowledge = await KnowledgeBaseAsync(cancellationToken).ConfigureAwait(false);
         var annotations = await Claims.GetAsync(cancellationToken).ConfigureAwait(false);
         var selected = KnowledgeProcedureDiscovery.Find(knowledge, annotations, query, environment, environmentFamily, capabilities, limit);
         var results = new List<KnowledgeProcedureDiscoveryView>(selected.Count);

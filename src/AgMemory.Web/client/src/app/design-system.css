@@ -124,6 +124,7 @@ body{min-width:0}.ag-app{min-width:0}
 }
 
 /* Knowledge search and evidence are one reading flow; the card grid reflows by available width. */
+.knowledge-pages { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-2, 8px); }
 .knowledge-catalog { display:grid; gap:var(--space-4, 16px); margin-block:var(--space-6, 24px); min-inline-size:0; }
 .knowledge-catalog [hidden] { display:none; }
 .knowledge-catalog .ag-catalog-search { min-inline-size:0; }
